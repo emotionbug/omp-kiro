@@ -495,7 +495,7 @@ test("all distinct ARNs sharing a provider ID are excluded and reported by both 
   assert.ok(!listed.targets.some((target) => target.provider === provider));
 });
 
-test("HTTP default generation and usage use the environment key; named providers use the stored key", async (t) => {
+test("environment and stored API keys route their pinned providers, and both are listed", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "kiro-key-accounts-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const authFile = join(root, "auth.sqlite3");
@@ -558,19 +558,114 @@ test("HTTP default generation and usage use the environment key; named providers
   await h.tools.get("web_search").execute("call", { query: "kiro" }, undefined, undefined, ctx);
   assert.deepEqual(operations, ["ListAvailableModels", "GenerateAssistantResponse", "GetUsageLimits", "web"]);
   account = "default";
-  for (const provider of ["kiro-http", "kiro-default-key"]) {
-    operations.length = 0;
-    const config = h.providers.get(provider);
-    const [auto] = await config.fetchDynamicModels();
-    const model = { ...auto, provider, api: "kiro-cli-http" };
-    const result = await config.streamSimple(model, { messages: [{ role: "user", content: "hi" }] }).result();
-    assert.equal(result.type, "done");
-    await h.commands.get("kiro-usage").handler("", { model });
-    assert.match(h.messages.at(-1).content, /Monthly credits/);
-    await h.tools.get("web_search").execute("call", { query: "kiro" }, undefined, undefined, { model });
-    assert.deepEqual(operations, ["ListAvailableModels", "GenerateAssistantResponse", "GetUsageLimits", "web"]);
-  }
+  const config = h.providers.get("kiro-default-key");
+  const [defaultAuto] = await config.fetchDynamicModels();
+  const defaultModel = { ...defaultAuto, provider: "kiro-default-key", api: "kiro-cli-http" };
+  operations.length = 0;
+  const defaultResult = await config.streamSimple(defaultModel, { messages: [{ role: "user", content: "hi" }] }).result();
+  assert.equal(defaultResult.type, "done");
+  await h.commands.get("kiro-usage").handler("", { model: defaultModel });
+  assert.match(h.messages.at(-1).content, /Monthly credits/);
+  await h.tools.get("web_search").execute("call", { query: "kiro" }, undefined, undefined, { model: defaultModel });
+  assert.deepEqual(operations, ["GenerateAssistantResponse", "GetUsageLimits", "web"]);
+  await h.commands.get("kiro-accounts").handler("", {});
+  assert.match(h.messages.at(-1).content, /kiro-default-key\/… — API key[\s\S]*kiro-work-key\/… — API key/);
   assert.deepEqual(JSON.parse(await readAuthSnapshot({ authFile })), defaultLogin);
+});
+
+const usageLimits = (used) => Response.json({
+  nextDateReset: Date.parse("2099-02-01T00:00:00Z") / 1000,
+  usageBreakdownList: [{ resourceType: "CREDIT", unit: "INVOCATIONS", currentUsage: used, usageLimit: 10 }],
+});
+
+test("kiro-http gives a session a profile with credits, fails over on a quota refusal and shares cached usage", async (t) => {
+  const { authFile } = await stores(t);
+  setEnv(t, "OMP_KIRO_TRANSPORT", "http");
+  setEnv(t, "OMP_KIRO_AUTH_FILE", authFile);
+  setEnv(t, "OMP_KIRO_MODEL_CATALOG_FILE", undefined);
+  setEnv(t, "KIRO_API_KEY", undefined);
+  // The first available profile in account/ARN order wins every random draw.
+  t.mock.method(Math, "random", () => 0);
+  const calls = [];
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    const operation = init.headers["x-amz-target"]?.split(".").at(-1);
+    const body = JSON.parse(init.body);
+    const profile = body.profileArn ?? init.headers["x-amzn-kiro-profile-arn"];
+    calls.push([operation, profile]);
+    if (operation === "ListAvailableModels") return Response.json({ models: [{ modelId: "auto", modelName: "Auto" }] });
+    if (operation === "GetUsageLimits") return usageLimits(profile === DEFAULT_ARN ? 10 : 5);
+    assert.equal(operation, "GenerateAssistantResponse");
+    if (profile === TEAM_ARN)
+      return Response.json({ __type: "ServiceQuotaExceededException", message: "Monthly quota exhausted" }, { status: 402 });
+    return new Response(frame(`answer from ${profile === PERSONAL_ARN ? "personal" : "default"}`));
+  });
+  const count = (name) => calls.filter(([operation]) => operation === name).length;
+  const h = host();
+  await kiroExtension(h.pi);
+  const pool = h.providers.get("kiro-http");
+  assert.deepEqual((await pool.fetchDynamicModels()).map(({ id, name }) => ({ id, name })), [{ id: "auto", name: "Kiro · Auto" }]);
+  const model = { id: "auto", provider: "kiro-http", api: "kiro-cli-http" };
+  const first = await pool.streamSimple(model, { messages: [{ role: "user", content: "hi" }] }, { sessionId: "one" }).result();
+  assert.equal(first.type, "done");
+  assert.deepEqual(first.message.content, [{ type: "text", text: "answer from personal" }]);
+  assert.equal(first.message.kiroRoute, "kiro-work-personal01");
+  // The default profile had no credits; the team profile refused before billing.
+  assert.deepEqual(calls.filter(([operation]) => operation === "GenerateAssistantResponse").map(([, arn]) => arn),
+    [TEAM_ARN, PERSONAL_ARN]);
+  assert.equal(count("GetUsageLimits"), 3);
+
+  const followUp = await pool.streamSimple(model, { messages: [
+    { role: "user", content: "hi" }, first.message, { role: "user", content: "again" },
+  ] }, { sessionId: "one" }).result();
+  assert.equal(followUp.message.kiroRoute, "kiro-work-personal01");
+  assert.equal(count("GetUsageLimits"), 3, "a session keeps its profile without asking for usage");
+
+  // Another process shares the usage file, including the recorded refusal.
+  const other = host();
+  await kiroExtension(other.pi);
+  const fresh = await other.providers.get("kiro-http").streamSimple(
+    model, { messages: [{ role: "user", content: "new" }] }, { sessionId: "two" },
+  ).result();
+  assert.equal(fresh.message.kiroRoute, "kiro-work-personal01");
+  assert.equal(count("GetUsageLimits"), 3);
+  await other.commands.get("kiro-usage").handler("", { model });
+  const usage = other.messages.at(-1).content;
+  assert.match(usage, /default \(kiro-default-default0001\): 0 of 10 credits remaining/);
+  assert.match(usage, /work · Team EU 1 \(kiro-work-team02\): no credits remaining \(Kiro refused a request\)/);
+  assert.match(usage, /work · Personal \(kiro-work-personal01\): 5 of 10 credits remaining/);
+  assert.equal(count("GetUsageLimits"), 3);
+  await other.commands.get("kiro-status").handler("", { model, sessionManager: { getSessionId: () => "two" } });
+  assert.match(other.messages.at(-1).content, /This session's account profile: kiro-work-personal01/);
+});
+
+test("kiro-http reports the refusal itself when no other profile can take the turn", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "kiro-pool-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const authFile = join(root, "auth.sqlite3");
+  await saveKiroAuth(workLogin, { authFile: kiroAccountAuthFile("work", { authFile }) });
+  await saveProfileCatalog([{ arn: PERSONAL_ARN, name: "Personal" }], {
+    authFile: kiroAccountAuthFile("work", { authFile }), credential: workLogin,
+  });
+  setEnv(t, "OMP_KIRO_TRANSPORT", "http");
+  setEnv(t, "OMP_KIRO_AUTH_FILE", authFile);
+  setEnv(t, "OMP_KIRO_MODEL_CATALOG_FILE", undefined);
+  setEnv(t, "KIRO_API_KEY", undefined);
+  const operations = [];
+  t.mock.method(globalThis, "fetch", async (_url, init) => {
+    const operation = init.headers["x-amz-target"].split(".").at(-1);
+    operations.push(operation);
+    if (operation === "ListAvailableModels") return Response.json({ models: [{ modelId: "auto" }] });
+    return Response.json({ __type: "ThrottlingException", message: "Limit reached", reason: "MONTHLY_REQUEST_COUNT" }, { status: 429 });
+  });
+  const h = host();
+  await kiroExtension(h.pi);
+  const result = await h.providers.get("kiro-http").streamSimple(
+    { id: "auto", provider: "kiro-http", api: "kiro-cli-http" }, { messages: [{ role: "user", content: "hi" }] },
+  ).result();
+  assert.equal(result.type, "error");
+  assert.match(result.error.errorMessage, /Kiro HTTP 429 \(ThrottlingException\): Limit reached/);
+  // A lone profile needs no usage request; its refusal is never retried.
+  assert.deepEqual(operations, ["ListAvailableModels", "GenerateAssistantResponse"]);
 });
 
 test("only matching-partition GovCloud profiles become account targets; dead grants stay signed in", async (t) => {

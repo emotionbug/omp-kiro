@@ -511,7 +511,7 @@ test("OMP Auto/off preserves advertised native off controls and omitted defaults
   }
 });
 
-test("profile switch bypasses an old snapshot and replaces native schemas without choosing another model", async (t) => {
+test("profile listing bypasses an old snapshot; kiro-http then pools every listed profile with its own schema", async (t) => {
   const credential = { ...auth, expires_at: "2999-01-01T00:00:00Z" };
   const f = await fixture(t, credential);
   setEnv(t, "OMP_KIRO_TRANSPORT", "http");
@@ -533,13 +533,15 @@ test("profile switch bypasses an old snapshot and replaces native schemas withou
         { arn: auth.profile_arn, profileName: "Original" },
         { arn: nextArn, profileName: "Next Profile" },
       ] });
-    if (new URL(url).hostname.startsWith("management.")) {
+    if (init.headers["x-amz-target"]?.endsWith(".ListAvailableModels")) {
       discoveries.push(JSON.parse(init.body).profileArn);
       return Response.json({ models: [
         { modelId: "cached", additionalModelRequestFieldsSchema: nextSchema },
         { modelId: "unrelated" },
       ] });
     }
+    // Usage stays unknown, which still leaves both profiles eligible.
+    if (new URL(url).hostname.startsWith("management.")) return new Response(null, { status: 503 });
     requests.push(JSON.parse(init.body).additionalModelRequestFields);
     return textResponse();
   });
@@ -552,7 +554,8 @@ test("profile switch bypasses an old snapshot and replaces native schemas withou
   assert.match(h.messages.at(-1).content, /Kiro profile selected/);
   assert.match(h.messages.at(-1).content, /snapshot.*bypassed.*models\.cmd/);
   assert.match(h.messages.at(-1).content, /all sessions sharing this managed auth store/);
-  assert.deepEqual(discoveries, [nextArn, auth.profile_arn, nextArn]);
+  assert.match(h.messages.at(-1).content, /kiro-http uses every listed profile/);
+  assert.deepEqual(new Set(discoveries), new Set([auth.profile_arn, nextArn]));
   assert.equal(h.selected.length, 1);
   assert.equal(h.selected[0].id, "cached");
   const unpinned = h.providers.findLast(({ id }) => id === "kiro-http").config;
@@ -562,9 +565,10 @@ test("profile switch bypasses an old snapshot and replaces native schemas withou
   assert.deepEqual(h.providers.slice(-2).map(({ id }) => id), [
     "kiro-default-catalogfixture", "kiro-default-catalogfixturenext",
   ]);
-  // Even an old host stream closure must resolve the new profile's schema.
+  // The snapshot catalog was the old profile's; both profiles now use live schemas.
   const after = await originalConfig.streamSimple(h.ctx.model, turnContext, { reasoning: "high" }).result();
   assert.equal(after.type, "done");
+  assert.ok(["kiro-default-catalogfixture", "kiro-default-catalogfixturenext"].includes(after.message.kiroRoute));
   assert.deepEqual(requests, [
     { reasoning: { effort: "high" } },
     { output_config: { effort: "high" } },
@@ -572,7 +576,7 @@ test("profile switch bypasses an old snapshot and replaces native schemas withou
   assert.equal(JSON.parse(await readFile(f.file, "utf8")).accountId, f.snapshot.accountId);
 });
 
-test("external profile selection blocks old native schemas until an explicit model refresh", async (t) => {
+test("an external profile selection reaches the next kiro-http turn with that profile's schema", async (t) => {
   const credential = { ...auth, expires_at: "2999-01-01T00:00:00Z" };
   const f = await fixture(t, credential);
   setEnv(t, "OMP_KIRO_TRANSPORT", "http");
@@ -591,26 +595,21 @@ test("external profile selection blocks old native schemas until an explicit mod
         additionalModelRequestFieldsSchema: discoveries === 1 ? cachedSchema : nextSchema,
       }] });
     }
-    requests.push(JSON.parse(init.body).additionalModelRequestFields);
+    requests.push(JSON.parse(init.body));
     return textResponse();
   });
   const h = profileCommandHost();
   await kiroExtension(h.pi);
-  const originalConfig = h.providers[0].config;
-  assert.equal((await originalConfig.streamSimple(cachedModel, turnContext, { reasoning: "high" }).result()).type, "done");
-  await saveKiroAuth({ ...credential, profile_arn: `${auth.profile_arn}-external` }, { authFile: f.authFile });
-  const blocked = await originalConfig.streamSimple(cachedModel, turnContext, { reasoning: "high" }).result();
-  assert.equal(blocked.type, "error");
-  assert.match(blocked.error.errorMessage, /profile changed.*\/kiro-model/);
-  assert.equal(discoveries, 1);
-  assert.equal(requests.length, 1, "stale schemas must not reach generation");
-  await h.commands.get("kiro-model").handler("cached", h.ctx);
-  assert.match(h.messages.at(-1).content, /Kiro model selected/);
-  assert.equal(h.selected[0].id, "cached");
-  assert.equal((await originalConfig.streamSimple(h.ctx.model, turnContext, { reasoning: "high" }).result()).type, "done");
-  assert.deepEqual(requests, [
-    { reasoning: { effort: "high" } },
-    { output_config: { effort: "high" } },
+  const { config } = h.providers[0];
+  assert.equal((await config.streamSimple(cachedModel, turnContext, { reasoning: "high" }).result()).type, "done");
+  const external = `${auth.profile_arn}-external`;
+  await saveKiroAuth({ ...credential, profile_arn: external }, { authFile: f.authFile });
+  const next = await config.streamSimple(cachedModel, turnContext, { reasoning: "high" }).result();
+  assert.equal(next.type, "done");
+  assert.equal(next.message.kiroRoute, "kiro-default-catalogfixtureexternal");
+  assert.deepEqual(requests.map((request) => [request.profileArn, request.additionalModelRequestFields]), [
+    [auth.profile_arn, { reasoning: { effort: "high" } }],
+    [external, { output_config: { effort: "high" } }],
   ]);
   assert.equal(discoveries, 2);
 });

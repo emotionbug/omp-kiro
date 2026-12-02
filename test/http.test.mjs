@@ -439,6 +439,26 @@ test("unadvertised tool calls reach OMP dispatch and later history uses the nati
   }
 });
 
+test("other providers' tool IDs reach Kiro in its format, still paired with their results", () => {
+  // Codex Responses IDs: Kiro rejects these with "Invalid tool use format".
+  const codex = `call_${"A".repeat(24)}|fc_${"0123456789abcdef".repeat(4)}`;
+  const sibling = `${codex.slice(0, 60)}|other`;
+  const native = "tooluse_kiro-native_1";
+  const body = buildHttpRequest({ model: "model", context: { ...context, messages: [
+    { role: "user", content: "Read" },
+    { role: "assistant", content: [codex, sibling, native].map((id) =>
+      ({ type: "toolCall", id, name: "read", arguments: { path: id } })) },
+    ...[codex, sibling, native].map((id) => ({ role: "toolResult", toolCallId: id, content: id })),
+  ] } });
+  const uses = body.conversationState.history[1].assistantResponseMessage.toolUses.map((use) => use.toolUseId);
+  const results = body.conversationState.currentMessage.userInputMessage.userInputMessageContext.toolResults
+    .map((result) => result.toolUseId);
+  assert.deepEqual(results, uses);
+  for (const id of uses) assert.match(id, /^[A-Za-z0-9_-]{1,64}$/);
+  assert.equal(new Set(uses).size, 3);
+  assert.equal(uses[2], native);
+});
+
 test("abort cancels a stalled response reader promptly", async () => {
   const controller = new AbortController();
   let cancelled = false;

@@ -4,6 +4,9 @@ import { closeSession, openKiro } from "./bridge.mjs";
 import { discoverHttpModels } from "./http.mjs";
 import { fetchKiroUsage } from "./usage.mjs";
 import { fetchKiroProfileUsage, listKiroProfiles, selectKiroProfile } from "./profiles.mjs";
+import { USAGE_CACHE_TTL_MS } from "./usage-cache.mjs";
+
+const POOL_SUMMARY = "kiro-http gives each session a random signed-in account profile that offers the model and has remaining credits, and keeps it until Kiro refuses it for credits or sign-in.";
 
 export class KiroCommandError extends Error {
   constructor(message, { code = "command_failed", status } = {}) {
@@ -50,7 +53,7 @@ export function getKiroCommands({ transport = "http" } = {}) {
           },
           {
             name: "kiro-profile",
-            description: "Change the managed Kiro profile for all sessions sharing this auth store",
+            description: "Change the saved Kiro profile of the default account's auth store",
             argumentHint: "[exact-name-or-arn]",
             kind: "action",
           },
@@ -180,7 +183,7 @@ function accountsText(accounts) {
   }
   lines.push(
     "",
-    "kiro-http/… uses the default account (the saved profile or KIRO_API_KEY). Pinned providers exist once a usable named account or multiple usable routes are available; pick their models per session. Add an account with omp-kiro login --account <name>.",
+    `kiro-http/… uses every listed profile above: ${POOL_SUMMARY.slice("kiro-http ".length)} Pinned providers use one profile; they exist once a usable named account or multiple usable routes are available. Add an account with omp-kiro login --account <name>.`,
   );
   return lines.join("\n");
 }
@@ -211,9 +214,70 @@ function requireIdle(ctx) {
     );
 }
 
+function modelListText(models, args) {
+  const filter = args.toLowerCase();
+  const selected = models.filter((model) => `${model.id} ${model.name}`.toLowerCase().includes(filter));
+  return selected.length
+    ? selected.map((model) => `${singleLine(model.id)} — ${singleLine(model.name)}`).join("\n")
+    : "No Kiro models match this filter. Use /kiro-models without a filter to see the full catalog.";
+}
+
+const credits = (value) => String(Math.round(value * 100) / 100);
+
+function poolUsageText(rows) {
+  const lines = rows.map(({ target, state, remaining, limit, checkedAt }) => {
+    const value = state === "unusable" ? "not usable; sign in again"
+      : state === "unknown" ? "usage unknown, not zero"
+        : Number.isFinite(remaining) ? `${credits(remaining)} of ${credits(limit)} credits remaining`
+          : "no credits remaining (Kiro refused a request)";
+    return `${singleLine(target.label)} (${target.provider}): ${value}; checked ${new Date(checkedAt).toISOString()}`;
+  });
+  lines.push(
+    "",
+    `${POOL_SUMMARY} Usage is cached for ${USAGE_CACHE_TTL_MS / 60_000} minutes and shared by OMP processes that use this auth directory. On-demand usage is never chosen automatically.`,
+  );
+  return lines.join("\n");
+}
+
+/** Status, models and usage of kiro-http's account profile pool. */
+async function poolQuery(name, args, { pool, sessionId, signal }) {
+  args = String(args).trim();
+  if (name !== "kiro-models" && args)
+    throw new KiroCommandError(`/${name} does not accept arguments.`, { code: "invalid_arguments" });
+  try {
+    if (name === "kiro-models") {
+      const models = await pool.models(signal);
+      signal?.throwIfAborted();
+      return { title: "Kiro models", text: modelListText(models, args) };
+    }
+    if (name === "kiro-status") {
+      const accounts = await pool.accounts();
+      const route = pool.sessionRoute(sessionId);
+      return {
+        title: "Kiro status",
+        text: [
+          "Transport: direct HTTP (no Kiro CLI required)",
+          POOL_SUMMARY,
+          route ? `This session's account profile: ${route}` : "This session has no account profile yet.",
+          "",
+          accountsText(accounts),
+          "",
+          "This is local credential status, not a network or generation check.",
+        ].join("\n"),
+      };
+    }
+    const rows = await pool.usage(signal);
+    signal?.throwIfAborted();
+    return { title: "Kiro usage", text: poolUsageText(rows) };
+  } catch (error) {
+    throw safeFailure(error, "http", signal);
+  }
+}
+
 function safeFailure(error, transport, signal) {
   if (signal?.aborted) return signal.reason;
   if (error instanceof KiroCommandError) return error;
+  if (error?.name === "KiroPoolError") return new KiroCommandError(error.message, { code: error.code });
   if (error?.name === "AbortError" || error?.name === "TimeoutError") return error;
   const profileFailures = {
     invalid_profile: "Provide an exact Kiro profile ARN or unique profile name. Use /kiro-profiles to list profiles.",
@@ -359,17 +423,9 @@ export async function executeKiroQuery(
               authProvider: authProvider ?? ((options) => loadKiroAuth({ ...options, authFile, useEnv })),
             });
       signal?.throwIfAborted();
-      const filter = args.toLowerCase();
-      const selected = models.filter((model) =>
-        `${model.id} ${model.name}`.toLowerCase().includes(filter),
-      );
       return {
         title: "Kiro models",
-        text: selected.length
-          ? selected
-              .map((model) => `${singleLine(model.id)} — ${singleLine(model.name)}`)
-              .join("\n")
-          : "No Kiro models match this filter. Use /kiro-models without a filter to see the full catalog.",
+        text: modelListText(models, args),
       };
     }
     if (name === "kiro-profiles") {
@@ -456,6 +512,7 @@ export function registerKiroCommands(pi, { transport = "http", authFile, service
             text: [
               `${singleLine(profileChanged.name)} — ${singleLine(profileChanged.arn)}`,
               "Selection is persisted for all sessions sharing this managed auth store. No generation was requested.",
+              "kiro-http uses every listed profile, whichever one is selected.",
               ...(profileNotice ? [profileNotice] : []),
               modelText,
             ].join("\n"),
@@ -470,13 +527,17 @@ export function registerKiroCommands(pi, { transport = "http", authFile, service
                 code: "account_unavailable",
               });
             const target = command.name === "kiro-profiles" ? apiKeyTarget && pinned : accountQuery && pinned;
-            result = await executeKiroQuery(command.name, args, {
-              transport,
-              authFile: target ? target.target.authFile : authFile,
-              ...(target ? { authProvider: target.authProvider, useEnv: target.target.account === DEFAULT_ACCOUNT } : {}),
-              signal,
-              services,
-            });
+            result = accountQuery && !pinned && services.pool
+              ? await poolQuery(command.name, args, {
+                pool: services.pool, sessionId: ctx.sessionManager?.getSessionId?.(), signal,
+              })
+              : await executeKiroQuery(command.name, args, {
+                transport,
+                authFile: target ? target.target.authFile : authFile,
+                ...(target ? { authProvider: target.authProvider, useEnv: target.target.account === DEFAULT_ACCOUNT } : {}),
+                signal,
+                services,
+              });
             if (target)
               result.text += `\nAccount profile: ${singleLine(target.target.label)} (${target.target.provider})`;
             if (command.name === "kiro-status" && ctx.model)

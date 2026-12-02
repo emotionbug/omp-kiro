@@ -141,8 +141,10 @@ function conversationId(sessionId) {
 
 // Native reasoning is replayed only to the model that produced and signed it.
 // Kiro carries one scalar per assistant message: the last complete phase.
-function replayableReasoning(message, model, provider) {
+function replayableReasoning(message, model, provider, route) {
   if (!isKiroHttpMessage(message, provider) || message.model !== model ||
+    // A pooled turn replays only reasoning its own account profile produced.
+    (route !== undefined && message.kiroRoute !== route) ||
     message.stopReason === "error" || message.stopReason === "aborted" ||
     (message.upstreamModel != null && message.upstreamModel !== model) ||
     !Array.isArray(message.content)) return undefined;
@@ -162,8 +164,19 @@ const PLACEHOLDER_TOOL = {
   inputSchema: { json: { type: "object", properties: {}, required: [] } },
 };
 
+const TOOL_USE_ID = /^[A-Za-z0-9_-]{1,64}$/;
+
+// Kiro rejects other providers' tool IDs (for example Codex `call_…|fc_…`)
+// with "Invalid tool use format". Map calls and results identically.
+function wireToolUseId(id) {
+  const value = String(id ?? "");
+  if (TOOL_USE_ID.test(value)) return value;
+  const hash = createHash("sha256").update(value).digest("base64url").slice(0, 16);
+  return `${value.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 47)}_${hash}`;
+}
+
 function prepareHttpRequest({
-  model, context, contextWindow, cwd, sessionId, provider = "kiro-http", modelRequestFieldsSchema, reasoning, disableReasoning, forceReasoningOff,
+  model, context, contextWindow, cwd, sessionId, provider = "kiro-http", route, modelRequestFieldsSchema, reasoning, disableReasoning, forceReasoningOff,
 }) {
   const additionalModelRequestFields = kiroEffortFields(modelRequestFieldsSchema, {
     reasoning, disableReasoning, forceReasoningOff,
@@ -210,9 +223,13 @@ function prepareHttpRequest({
                 // them as not found; history must still reference a sent spec.
                 const known = advertised.has(block.name);
                 if (!known) placeholderUsed = true;
-                return { toolUseId: block.id, name: known ? block.name : PLACEHOLDER_TOOL.name, input: block.arguments };
+                return {
+                  toolUseId: wireToolUseId(block.id),
+                  name: known ? block.name : PLACEHOLDER_TOOL.name,
+                  input: block.arguments,
+                };
               });
-      const reasoningContent = replayableReasoning(message, model, provider);
+      const reasoningContent = replayableReasoning(message, model, provider, route);
       const previous = messages.at(-1)?.assistantResponseMessage;
       if (previous) {
         previous.content += `${previous.content && content ? "\n\n" : ""}${content}`;
@@ -242,7 +259,7 @@ function prepareHttpRequest({
       const part = { text: truncateToolText(full, fullBytes, TOOL_RESULT_MAX_BYTES) };
       (isCurrent ? currentResults : historicalResults).push({ part, full, fullBytes, imageOnly });
       previous.userInputMessageContext.toolResults.push({
-        toolUseId: message.toolCallId,
+        toolUseId: wireToolUseId(message.toolCallId),
         content: [part],
         status: message.isError ? "error" : "success",
       });
@@ -435,6 +452,14 @@ function isTransientHttpError(error) {
       .includes(error.code?.split("#").at(-1));
 }
 
+/** An unbilled rejection by this account profile's credits or request limit. */
+export function isKiroQuotaError(error) {
+  if (!(error instanceof KiroHttpError) || error.metered || error.contextOverflow) return false;
+  if (["MONTHLY_REQUEST_COUNT", "DAILY_REQUEST_COUNT"].includes(error.reason)) return true;
+  return error.status === 402 || /quota|usage[_-]?limit|credit|payment/i.test(error.code ?? "") ||
+    /quota|monthly.*limit|insufficient.*credit|payment required/i.test(error.message);
+}
+
 function continueHttpRequest(prepared, text) {
   const state = prepared.body.conversationState;
   const current = state.currentMessage.userInputMessage;
@@ -467,6 +492,7 @@ export function createHttpTransport({
   fetchImpl = defaultFetch,
   authProvider = loadKiroAuth,
   provider,
+  route,
   retry,
   idleTimeoutMs,
 } = {}) {
@@ -477,7 +503,7 @@ export function createHttpTransport({
   }) {
     signal?.throwIfAborted();
     const prepared = prepareHttpRequest({
-      model, context, contextWindow, cwd, sessionId, provider, modelRequestFieldsSchema, reasoning, disableReasoning, forceReasoningOff,
+      model, context, contextWindow, cwd, sessionId, provider, route, modelRequestFieldsSchema, reasoning, disableReasoning, forceReasoningOff,
     });
     const { body } = prepared;
     if (continuePartial && onRestart)

@@ -1,6 +1,6 @@
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai";
 import { closeSession, discoverModels, runTurn } from "./server/bridge.mjs";
-import { createHttpTransport, discoverHttpModels, runHttpTurn } from "./server/http.mjs";
+import { createHttpTransport, discoverHttpModels } from "./server/http.mjs";
 import { registerKiroCommands } from "./server/commands.mjs";
 import { abortableRequest, isTransientNetworkError, isTlsError } from "./server/network.mjs";
 import { registerKiroWebSearch } from "./server/web.mjs";
@@ -8,6 +8,11 @@ import { pinnedKiroAuth, readKiroAuth } from "./server/auth.mjs";
 import { DEFAULT_ACCOUNT, kiroAccountTargets, listKiroAccounts, pinnedKiroTargets } from "./server/accounts.mjs";
 import { kiroCatalogAccountId, readKiroModelCatalog } from "./server/model-catalog.mjs";
 import { kiroThinkingConfig } from "./server/effort.mjs";
+import { createKiroPool, KiroPoolError, noKiroAccount } from "./server/pool.mjs";
+import { createUsageCache } from "./server/usage-cache.mjs";
+
+// The unpinned HTTP provider: a pool of every signed-in account profile.
+const POOL = "kiro-http";
 
 const unavailableAccount = () =>
   new Error("This Kiro account profile is no longer usable. Sign in again or choose another Kiro model; no replacement model was selected.");
@@ -39,7 +44,12 @@ function streamKiro(model, context, options = {}, transport, route) {
     let textIndex;
     let thinking;
     let thinkingIndex;
-    const append = (block) => message.content.push(block) - 1;
+    // Once output is shown, a refused profile can no longer be swapped out.
+    let published = false;
+    const append = (block) => {
+      published = true;
+      return message.content.push(block) - 1;
+    };
     const endText = () => {
       if (!text) return;
       stream.push({ type: "text_end", contentIndex: textIndex, content: text.text, partial: message });
@@ -54,61 +64,83 @@ function streamKiro(model, context, options = {}, transport, route) {
     try {
       options.signal?.throwIfAborted();
       if (!route) throw unavailableAccount();
-      const modelRequestFieldsSchema = transport === "http"
-        ? await route.resolveModelSchema(model.id, options.signal)
-        : undefined;
-      const thinkingConfig = transport === "http" ? kiroThinkingConfig(modelRequestFieldsSchema) : undefined;
-      // Custom streamSimple providers bypass OMP's mandatory-reasoning clamp.
-      // Auto/off must use the native floor when this model cannot disable reasoning.
-      const useMinimumEffort = thinkingConfig?.requiresEffort &&
-        (options.reasoning === undefined || options.disableReasoning || options.forceReasoningOff);
-      const runTransport = route.runTurn;
-      const outcome = await runTransport({
-        model: model.id,
-        context,
-        cwd: options.cwd ?? process.cwd(),
-        signal: options.signal,
-        sessionId: options.sessionId,
-        ...(transport === "http" ? {
-          contextWindow: model.contextWindow,
-          continuePartial: true,
-          modelRequestFieldsSchema,
-          reasoning: useMinimumEffort ? thinkingConfig.efforts[0] : options.reasoning,
-          disableReasoning: !useMinimumEffort && model.reasoning ? options.disableReasoning : undefined,
-          forceReasoningOff: useMinimumEffort ? undefined : options.forceReasoningOff,
-          // The transport owns each block and has already applied text and
-          // signature updates; signatures and opaque data never become deltas.
-          onReasoning({ type, block, delta }) {
-            if (type === "start") {
-              endText();
+      const excluded = new Set();
+      let refusal;
+      let outcome;
+      for (;;) {
+        let lease;
+        try {
+          lease = await route.acquire({
+            modelId: model.id, context, sessionId: options.sessionId, signal: options.signal, excluded,
+          });
+        } catch (error) {
+          // No other profile can take the turn: report the refusal itself.
+          if (refusal && error instanceof KiroPoolError) throw refusal;
+          throw error;
+        }
+        const modelRequestFieldsSchema = lease.modelRequestFieldsSchema;
+        const thinkingConfig = transport === "http" ? kiroThinkingConfig(modelRequestFieldsSchema) : undefined;
+        // Custom streamSimple providers bypass OMP's mandatory-reasoning clamp.
+        // Auto/off must use the native floor when this model cannot disable reasoning.
+        const useMinimumEffort = thinkingConfig?.requiresEffort &&
+          (options.reasoning === undefined || options.disableReasoning || options.forceReasoningOff);
+        try {
+          outcome = await lease.runTurn({
+            model: model.id,
+            context,
+            cwd: options.cwd ?? process.cwd(),
+            signal: options.signal,
+            sessionId: options.sessionId,
+            ...(transport === "http" ? {
+              contextWindow: model.contextWindow,
+              continuePartial: true,
+              modelRequestFieldsSchema,
+              reasoning: useMinimumEffort ? thinkingConfig.efforts[0] : options.reasoning,
+              disableReasoning: !useMinimumEffort && model.reasoning ? options.disableReasoning : undefined,
+              forceReasoningOff: useMinimumEffort ? undefined : options.forceReasoningOff,
+              // The transport owns each block and has already applied text and
+              // signature updates; signatures and opaque data never become deltas.
+              onReasoning({ type, block, delta }) {
+                if (type === "start") {
+                  endText();
+                  endThinking();
+                  thinking = block;
+                  thinkingIndex = append(block);
+                  stream.push({ type: "thinking_start", contentIndex: thinkingIndex, partial: message });
+                } else if (type === "delta") {
+                  if (block === thinking && delta)
+                    stream.push({ type: "thinking_delta", contentIndex: thinkingIndex, delta, partial: message });
+                } else if (type === "end") {
+                  if (block === thinking) endThinking();
+                } else if (type === "redacted") {
+                  endText();
+                  endThinking();
+                  append(block);
+                }
+              },
+            } : {}),
+            onText(delta) {
+              if (!delta) return;
               endThinking();
-              thinking = block;
-              thinkingIndex = append(block);
-              stream.push({ type: "thinking_start", contentIndex: thinkingIndex, partial: message });
-            } else if (type === "delta") {
-              if (block === thinking && delta)
-                stream.push({ type: "thinking_delta", contentIndex: thinkingIndex, delta, partial: message });
-            } else if (type === "end") {
-              if (block === thinking) endThinking();
-            } else if (type === "redacted") {
-              endText();
-              endThinking();
-              append(block);
-            }
-          },
-        } : {}),
-        onText(delta) {
-          if (!delta) return;
-          endThinking();
-          if (!text) {
-            text = { type: "text", text: "" };
-            textIndex = append(text);
-            stream.push({ type: "text_start", contentIndex: textIndex, partial: message });
-          }
-          text.text += delta;
-          stream.push({ type: "text_delta", contentIndex: textIndex, delta, partial: message });
-        },
-      });
+              if (!text) {
+                text = { type: "text", text: "" };
+                textIndex = append(text);
+                stream.push({ type: "text_start", contentIndex: textIndex, partial: message });
+              }
+              text.text += delta;
+              stream.push({ type: "text_delta", contentIndex: textIndex, delta, partial: message });
+            },
+          });
+        } catch (error) {
+          if (published || options.signal?.aborted || !lease.refused || !(await lease.refused(error)))
+            throw error;
+          excluded.add(lease.id);
+          refusal = error;
+          continue;
+        }
+        if (lease.id) message.kiroRoute = lease.id;
+        break;
+      }
       options.signal?.throwIfAborted();
       endText();
       endThinking();
@@ -195,25 +227,23 @@ function providerModels(models, transport, label) {
   });
 }
 
-/** One account profile with its own auth, model catalog and native schemas. */
-function pinnedProvider(target) {
+/**
+ * One account profile with its own auth, model catalog and native schemas.
+ * `seed` is an offline snapshot catalog bound to this profile.
+ */
+function accountEntry(target, seed) {
   const authProvider = pinnedKiroAuth({
     authFile: target.authFile,
     profileArn: target.arn ?? undefined,
     useEnv: target.account === DEFAULT_ACCOUNT,
   });
-  const schemas = new Map();
-  let ids;
+  let models = seed;
   let pending;
-  const discover = () => {
+  const load = () => {
     if (!pending) {
       const request = discoverHttpModels({ authProvider }).then((catalog) => {
-        schemas.clear();
-        for (const model of catalog)
-          if (model.additionalModelRequestFieldsSchema !== undefined)
-            schemas.set(model.id, model.additionalModelRequestFieldsSchema);
-        ids = new Set(catalog.map((model) => model.id));
-        return providerModels(catalog, "http", target.label);
+        models = catalog;
+        return catalog;
       });
       pending = request;
       void request.finally(() => {
@@ -222,24 +252,39 @@ function pinnedProvider(target) {
     }
     return pending;
   };
+  const refresh = (signal) => (signal ? abortableRequest(load, signal) : load());
+  // Host cache hits skip fetchDynamicModels in a new process.
+  const catalog = async (signal) => models ?? refresh(signal);
+  const schemaFor = async (id, signal) => {
+    const row = (await catalog(signal)).find((model) => model.id === id);
+    if (!row)
+      throw new Error(`This model is unavailable for Kiro ${target.label}. List its models with /kiro-models; no replacement model was selected.`);
+    return row.additionalModelRequestFieldsSchema;
+  };
+  const runPinned = createHttpTransport({ authProvider, provider: target.provider });
   return {
     target,
     authProvider,
-    discover,
+    catalog,
+    refresh,
+    schemaFor,
+    discover: async () => providerModels(await load(), "http", target.label),
+    // Pool turns keep kiro-http history and tag replayable reasoning with this profile.
+    runPooled: createHttpTransport({ authProvider, provider: POOL, route: target.provider }),
     route: {
-      runTurn: createHttpTransport({ authProvider, provider: target.provider }),
-      async resolveModelSchema(id, signal) {
-        // Host cache hits skip fetchDynamicModels in a new process.
-        if (!ids) {
-          if (signal) await abortableRequest(discover, signal);
-          else await discover();
-        }
-        if (!ids.has(id))
-          throw new Error(`This model is unavailable for Kiro ${target.label}. List its models with /kiro-models; no replacement model was selected.`);
-        return schemas.get(id);
-      },
+      acquire: async ({ modelId, signal }) => ({
+        modelRequestFieldsSchema: await schemaFor(modelId, signal),
+        runTurn: runPinned,
+      }),
     },
   };
+}
+
+/** The profile that served this session's latest pooled answer, also after a restart. */
+function lastPooledRoute(context) {
+  return context.messages?.findLast((message) =>
+    message.role === "assistant" && message.provider === POOL && message.api === "kiro-cli-http" &&
+    typeof message.kiroRoute === "string")?.kiroRoute;
 }
 
 export default async function kiroExtension(pi) {
@@ -255,7 +300,7 @@ export default async function kiroExtension(pi) {
     }
   });
   pi.on("session_before_switch", (_event, ctx) => closeSession(ctx.sessionManager.getSessionId()));
-  const provider = transport === "http" ? "kiro-http" : "kiro-cli";
+  const provider = transport === "http" ? POOL : "kiro-cli";
   // Every Kiro provider shares one API; the model's provider selects its account route.
   const routes = new Map();
   const streamSimple = (model, context, options) =>
@@ -267,109 +312,66 @@ export default async function kiroExtension(pi) {
     ...catalog,
     streamSimple,
   });
-  // OMP's public model object need not carry the native request schema.
-  const modelSchemas = new Map();
-  const catalogModelIds = new Set();
-  let catalogLoaded = false;
-  let catalogFetch;
-  let catalogVersion = 0;
-  let catalogAccountId;
-  let catalogRefreshRequired = false;
-  let snapshotActive = false;
-  const rememberModels = (catalog, accountId, version) => {
-    if (version !== catalogVersion)
-      throw new Error("Kiro profile changed during model discovery. Use /kiro-model <id> to refresh the session model.");
-    modelSchemas.clear();
-    catalogModelIds.clear();
-    for (const model of catalog) {
-      catalogModelIds.add(model.id);
-      if (transport === "http" && model.additionalModelRequestFieldsSchema !== undefined)
-        modelSchemas.set(model.id, model.additionalModelRequestFieldsSchema);
-    }
-    catalogAccountId = accountId;
-    catalogLoaded = true;
-    catalogRefreshRequired = false;
-    return providerModels(catalog, transport);
-  };
-  const invalidateModels = () => {
-    catalogVersion++;
-    modelSchemas.clear();
-    catalogModelIds.clear();
-    catalogLoaded = false;
-    catalogFetch = undefined;
-    catalogRefreshRequired = true;
-  };
-  const fetchModels = () => {
-    if (!catalogFetch) {
-      const version = catalogVersion;
-      const request = (async () => {
-        const accountId = transport === "http"
-          ? kiroCatalogAccountId(await readKiroAuth())
-          : undefined;
-        const catalog = await (transport === "http" ? discoverHttpModels() : discoverModels());
-        if (transport === "http" && accountId !== kiroCatalogAccountId(await readKiroAuth()))
-          throw new Error("Kiro profile changed during model discovery. Use /kiro-model <id> to refresh the session model.");
-        return rememberModels(catalog, accountId, version);
-      })();
-      catalogFetch = request;
-      void request.finally(() => {
-        if (catalogFetch === request) catalogFetch = undefined;
-      }).catch(() => {});
-    }
-    return catalogFetch;
-  };
-  const useLiveCatalog = () => {
-    const notice = snapshotActive
-      ? "The configured model snapshot belongs to the previous profile and is bypassed in this process. Regenerate it with models.cmd before restarting with that snapshot."
-      : undefined;
-    snapshotActive = false;
-    registerProvider({ models: [], fetchDynamicModels: fetchModels });
-    return notice;
-  };
-  const checkProfileIdentity = async () => {
-    if (transport !== "http") return false;
-    const accountId = kiroCatalogAccountId(await readKiroAuth());
-    if (catalogAccountId !== undefined && catalogAccountId !== accountId) {
-      invalidateModels();
-      catalogAccountId = accountId;
-      useLiveCatalog();
-      return true;
-    }
-    return false;
-  };
-  const resolveModelSchema = async (id, signal) => {
-    await checkProfileIdentity();
-    if (catalogRefreshRequired)
-      throw new Error("Kiro profile changed; the session model catalog must be refreshed. Use /kiro-models and /kiro-model <id> before continuing.");
-    // Host cache hits skip fetchDynamicModels, so native schemas may not yet
-    // have been loaded in this process.
-    if (!catalogLoaded) {
-      if (signal) await abortableRequest(fetchModels, signal);
-      else await fetchModels();
-    }
-    if (!catalogModelIds.has(id))
-      throw new Error("This model is unavailable for the selected Kiro profile. Use /kiro-models and /kiro-model <id>; no replacement model was selected.");
-    return modelSchemas.get(id);
-  };
   const registerProvider = (catalog) => pi.registerProvider(provider, providerConfig(catalog));
-  routes.set(provider, { resolveModelSchema, runTurn: transport === "http" ? runHttpTurn : runTurn });
+  if (transport === "acp") {
+    routes.set(provider, { acquire: async () => ({ runTurn }) });
+    registerProvider({ fetchDynamicModels: async () => providerModels(await discoverModels(), "acp") });
+    registerKiroCommands(pi, { transport, services: {} });
+    return;
+  }
+
+  // Every usable account profile, keyed by its provider ID. Entries survive
+  // re-reads while their store, ARN and label stay the same.
+  const entries = new Map();
+  let snapshotSeed;
+  const syncTargets = async () => {
+    const { targets } = kiroAccountTargets(await listKiroAccounts());
+    const wanted = new Map(targets.map((target) => [target.provider, target]));
+    for (const [name, entry] of entries) {
+      const next = wanted.get(name);
+      if (!next || next.authFile !== entry.target.authFile || next.arn !== entry.target.arn ||
+          next.label !== entry.target.label)
+        entries.delete(name);
+    }
+    for (const target of targets) {
+      if (entries.has(target.provider)) continue;
+      const seeded = snapshotSeed && target.account === DEFAULT_ACCOUNT && (target.arn ?? null) === snapshotSeed.arn;
+      entries.set(target.provider, accountEntry(target, seeded ? snapshotSeed.models : undefined));
+    }
+    return targets;
+  };
+  const pool = createKiroPool({
+    entries: async () => (await syncTargets()).map((target) => entries.get(target.provider)),
+    usage: createUsageCache(),
+  });
+  const poolModels = async () => providerModels(await pool.models(), "http");
+  routes.set(provider, {
+    async acquire({ modelId, context, sessionId, signal, excluded }) {
+      const entry = await pool.select({ modelId, sessionId, preferred: lastPooledRoute(context), excluded, signal });
+      return {
+        id: entry.target.provider,
+        modelRequestFieldsSchema: await entry.schemaFor(modelId, signal),
+        runTurn: entry.runPooled,
+        refused: (error) => pool.refused(entry, error, sessionId),
+      };
+    },
+  });
+
+  // Pinned providers: the registered subset of account profiles.
   const pinned = new Map();
   const pendingPinRefresh = new Set();
   const reconcilePinned = async (registry, signal) => {
-    let targets;
+    let wanted;
     try {
-      const { targets: routes } = kiroAccountTargets(await listKiroAccounts());
-      targets = pinnedKiroTargets(routes);
+      wanted = new Map(pinnedKiroTargets(await syncTargets()).map((target) => [target.provider, entries.get(target.provider)]));
     } catch {
       // An unreadable accounts directory keeps the current registrations.
       return;
     }
     signal?.throwIfAborted();
-    const wanted = new Map(targets.map((target) => [target.provider, target]));
     for (const [name, entry] of pinned) {
       const next = wanted.get(name);
-      if (next && next.authFile === entry.target.authFile && next.arn === entry.target.arn &&
-          next.label === entry.target.label) {
+      if (next === entry) {
         wanted.delete(name);
         continue;
       }
@@ -380,12 +382,11 @@ export default async function kiroExtension(pi) {
         pi.unregisterProvider(name);
       }
     }
-    for (const target of wanted.values()) {
-      const entry = pinnedProvider(target);
-      pinned.set(target.provider, entry);
-      routes.set(target.provider, entry.route);
-      pi.registerProvider(target.provider, providerConfig({ fetchDynamicModels: entry.discover }));
-      if (registry) pendingPinRefresh.add(target.provider);
+    for (const entry of wanted.values()) {
+      pinned.set(entry.target.provider, entry);
+      routes.set(entry.target.provider, entry.route);
+      pi.registerProvider(entry.target.provider, providerConfig({ fetchDynamicModels: entry.discover }));
+      if (registry) pendingPinRefresh.add(entry.target.provider);
     }
     if (!registry || !pendingPinRefresh.size) return;
     // Runtime registration installs the dynamic callbacks but does not load
@@ -406,49 +407,87 @@ export default async function kiroExtension(pi) {
     const reconcile = () => reconcilePinned(registry, signal);
     return (syncing = syncing.then(reconcile, reconcile));
   };
+
+  // An explicit offline snapshot lists kiro-http models at startup. It is
+  // bound to the default account's profile, whose pooled entry reuses it.
   const catalogFile = process.env.OMP_KIRO_MODEL_CATALOG_FILE;
+  let snapshotActive = false;
+  let snapshotAccountId = null;
   let models;
-  if (transport === "http" && catalogFile !== undefined) {
+  if (catalogFile !== undefined) {
     try {
       const auth = await readKiroAuth();
-      models = rememberModels(await readKiroModelCatalog(catalogFile, { auth }), kiroCatalogAccountId(auth), catalogVersion);
-      snapshotActive = true;
+      const rows = await readKiroModelCatalog(catalogFile, { auth });
+      models = providerModels(rows, "http");
+      snapshotAccountId = kiroCatalogAccountId(auth);
+      snapshotSeed = { arn: auth.kind === "api-key" ? null : auth.profile_arn ?? null, models: rows };
     } catch (error) {
       // Keep the snapshot registration offline even when this login is dead.
       // An explicit model refresh can adopt a replacement login.
       if (error?.code !== "credential_disabled") throw error;
       models = [];
-      catalogAccountId = null;
-      snapshotActive = true;
     }
+    snapshotActive = true;
   }
-  // Startup snapshots remain authoritative until a profile change invalidates
-  // their account binding; only then do we replace them with live discovery.
-  registerProvider(models !== undefined ? { models } : { fetchDynamicModels: fetchModels });
-  if (transport === "http") {
-    // A host may discover every dynamic registration on its startup drain.
-    // A default-account snapshot cannot seed other accounts; explicitly
-    // reconcile those providers with /kiro-accounts when ready to go online.
-    if (catalogFile === undefined) await syncPinnedProviders();
-    registerKiroWebSearch(pi, {
-      authProviderFor(model) {
-        if (model?.api !== "kiro-cli-http" || model.provider === provider) return undefined;
+  const useLiveCatalog = () => {
+    const notice = snapshotActive
+      ? "The configured model snapshot belongs to the previous profile and is bypassed in this process. Regenerate it with models.cmd before restarting with that snapshot."
+      : undefined;
+    snapshotActive = false;
+    snapshotSeed = undefined;
+    registerProvider({ models: [], fetchDynamicModels: poolModels });
+    return notice;
+  };
+  const checkSnapshotIdentity = async () => {
+    if (!snapshotActive) return;
+    let accountId;
+    try {
+      accountId = kiroCatalogAccountId(await readKiroAuth());
+    } catch {
+      return;
+    }
+    if (accountId !== snapshotAccountId) useLiveCatalog();
+  };
+  // Startup snapshots remain authoritative until the default account changes.
+  registerProvider(models !== undefined ? { models } : { fetchDynamicModels: poolModels });
+  // A host may discover every dynamic registration on its startup drain.
+  // A default-account snapshot cannot seed other accounts; explicitly
+  // reconcile those providers with /kiro-accounts when ready to go online.
+  if (catalogFile === undefined) await syncPinnedProviders();
+
+  // kiro-http and non-Kiro models search with the session's pooled profile,
+  // or else the first signed-in one, resolved once per tool call.
+  const pooledSearchAuth = (sessionId) => {
+    let entry;
+    return async (options) => {
+      if (!entry) {
+        const [first] = await syncTargets();
+        entry = entries.get(pool.sessionRoute(sessionId)) ?? entries.get(first?.provider);
+        if (!entry) throw noKiroAccount();
+      }
+      return entry.authProvider(options);
+    };
+  };
+  registerKiroWebSearch(pi, {
+    authProviderFor(model, ctx) {
+      if (model?.api === "kiro-cli-http" && model.provider !== provider)
         return pinned.get(model.provider)?.authProvider ?? (() => { throw unavailableAccount(); });
-      },
-    });
-  }
+      return pooledSearchAuth(ctx?.sessionManager?.getSessionId?.());
+    },
+  });
   registerKiroCommands(pi, {
     transport,
     services: {
-      onBeforeModelRefresh: checkProfileIdentity,
-      async onProfileChanged() {
-        invalidateModels();
-        const notice = useLiveCatalog();
-        catalogAccountId = kiroCatalogAccountId(await readKiroAuth());
-        return notice;
-      },
+      onBeforeModelRefresh: checkSnapshotIdentity,
+      onProfileChanged: async () => (snapshotActive ? useLiveCatalog() : undefined),
       pinnedTarget: (name) => pinned.get(name),
       onAccountsChanged: syncPinnedProviders,
+      pool: {
+        models: (signal) => pool.models(signal),
+        usage: (signal) => pool.usage(signal),
+        accounts: () => listKiroAccounts(),
+        sessionRoute: (sessionId) => pool.sessionRoute(sessionId),
+      },
     },
   });
 }

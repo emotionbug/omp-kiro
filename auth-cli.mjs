@@ -26,12 +26,13 @@ import {
   listKiroAccounts,
   pinnedKiroTargets,
 } from "./server/accounts.mjs";
+import { createUsageCache, kiroUsageCacheFile } from "./server/usage-cache.mjs";
 
 function usage() {
   console.log(`Usage: omp-kiro <command> [options]
 
 Commands:
-  login                 Authenticate without invoking Kiro CLI
+  login                 Sign in to a named account without invoking Kiro CLI
   accounts              List every local account, its profiles and model providers
   auth status           Show non-secret local login status
   auth logout           Remove this plugin's active login (not CLI login)
@@ -49,14 +50,17 @@ Login options:
   --timeout <seconds>   Overall deadline (default: 600)
 
 Storage options:
-  --account <name>      Named account next to the default store (default: default)
+  --account <name>      Account to use. login and auth import-cli ask for it in a
+                        terminal and require it otherwise; other commands default
+                        to the default account
   --auth-file <path>    Default plugin SQLite file (or OMP_KIRO_AUTH_FILE)
   --database <path>     Source CLI SQLite file for auth import-cli only
   --json                Machine-readable accounts, auth status, profiles or profile
 
-Each account is a separate login stored in accounts/<name>.sqlite3 beside the
-default store. Once a named account exists, or one account has several
-profiles, every account profile gets its own OMP model provider
+Each login is an account: the default store or accounts/<name>.sqlite3 beside
+it. kiro-http/<model> uses every signed-in account profile, giving each session
+a random one with remaining credits. Once a named account exists, or one account
+has several profiles, every account profile also gets its own OMP model provider
 (kiro-<account>-<profile id>/<model>) so a session can pin it.
 
 No browser is launched automatically. Open the displayed authorization link on
@@ -82,6 +86,23 @@ async function requestCallback({ signal }) {
   });
   try {
     return await terminal.question("Redirected URL: ", { signal });
+  } finally {
+    terminal.close();
+  }
+}
+
+// Every login names its account, so a second login never replaces the first.
+async function requestAccount() {
+  if (process.stdin.isTTY !== true)
+    throw new Error("Each login is a named account: pass --account <name> when not running in a terminal.");
+  const controller = new AbortController();
+  const terminal = createInterface({ input: process.stdin, output: process.stdout, terminal: true });
+  terminal.on("SIGINT", () => controller.abort(new DOMException("Authentication cancelled", "AbortError")));
+  try {
+    return (await terminal.question(
+      "Account name for this login (1–32 lowercase letters, digits or inner hyphens; \"default\" is the default store): ",
+      { signal: controller.signal },
+    )).trim();
   } finally {
     terminal.close();
   }
@@ -158,7 +179,8 @@ export async function runAuthCli(argv = process.argv.slice(2)) {
   if (values.account !== undefined && command === "accounts")
     throw new Error("accounts lists every account; --account selects one for the other commands.");
   const defaultAuthFile = values["auth-file"] ? resolve(values["auth-file"]) : authFilePath();
-  const account = values.account ?? DEFAULT_ACCOUNT;
+  const signsIn = command === "login" || command === "auth import-cli";
+  const account = values.account ?? (signsIn ? await requestAccount() : DEFAULT_ACCOUNT);
   const authFile = kiroAccountAuthFile(account, { authFile: defaultAuthFile });
   const useEnv = account === DEFAULT_ACCOUNT && defaultAuthFile === authFilePath();
   const authOptions = { authFile, useEnv };
@@ -247,6 +269,7 @@ export async function runAuthCli(argv = process.argv.slice(2)) {
         signal,
         ...(values.database ? { databasePath: resolve(values.database) } : {}),
       });
+      await forgetUsage(defaultAuthFile, account);
       console.log(
         `CLI social login imported into ${authFile}; the source database was not changed.`,
       );
@@ -286,6 +309,7 @@ export async function runAuthCli(argv = process.argv.slice(2)) {
         "Unsupported provider; choose google, github, builder-id, identity-center, or api-key.",
       );
     await saveKiroAuth(credential, { authFile, expectedRaw, signal, replacesLogin: true });
+    await forgetUsage(defaultAuthFile, account);
     if (provider === "api-key") {
       console.log(`Authenticated API key. Credentials saved to ${authFile}.`);
       if (account === DEFAULT_ACCOUNT) {
@@ -295,7 +319,7 @@ export async function runAuthCli(argv = process.argv.slice(2)) {
         console.log("Use: omp --model kiro-http/auto");
       } else {
         console.log(`Named accounts are found beside ${defaultAuthFile}; OMP and Passession must use that same default store.`);
-        console.log(`Use: omp --model ${kiroTargetProvider(account, null, "api-key")}/auto`);
+        console.log(`Use: omp --model kiro-http/auto to share every signed-in account, or ${kiroTargetProvider(account, null, "api-key")}/auto for this one.`);
       }
       return;
     }
@@ -331,16 +355,22 @@ export async function runAuthCli(argv = process.argv.slice(2)) {
         console.log("KIRO_API_KEY takes precedence over the saved default. Unset it to use this login.");
       if (unselected)
         console.log("No profile was selected: select an assigned ARN for kiro-http, or run omp-kiro accounts to see available pinned providers and collisions.");
-      else console.log("Use: omp --model kiro-http/auto");
+      else console.log("Use: omp --model kiro-http/auto (every signed-in account profile)");
     } else {
       console.log(`Named accounts are found beside ${defaultAuthFile}; OMP and Passession must use that same default store.`);
-      if (pins.length) console.log(`Use: omp --model ${pins[0].provider}/auto`);
+      console.log("Use: omp --model kiro-http/auto to share every signed-in account profile.");
+      if (pins.length) console.log(`Or pin this account: omp --model ${pins[0].provider}/auto`);
     }
   } finally {
     clearTimeout(timer);
     process.removeListener("SIGINT", abort);
     process.removeListener("SIGTERM", abort);
   }
+}
+
+// A new login must not inherit the replaced login's cached refusal.
+async function forgetUsage(defaultAuthFile, account) {
+  await createUsageCache({ file: kiroUsageCacheFile(defaultAuthFile) }).forget(`${account}:`);
 }
 
 const entrypoint = process.argv[1];

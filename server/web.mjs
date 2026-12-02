@@ -141,7 +141,7 @@ export function createKiroSearchTool(options = {}) {
   };
 }
 
-/** `authProviderFor(model)` selects a pinned account profile for the session's current model. */
+/** `authProviderFor(model, ctx)` selects the account profile for the session's current model. */
 export function registerKiroWebSearch(pi, { authProviderFor, ...options } = {}) {
   const tool = createKiroSearchTool(options);
   pi.registerTool({
@@ -157,7 +157,7 @@ export function registerKiroWebSearch(pi, { authProviderFor, ...options } = {}) 
       ).describe("Search query, 1–200 Unicode characters."),
     }).strict(),
     async execute(_id, params, signal, _onUpdate, ctx) {
-      const authProvider = authProviderFor?.(ctx?.model);
+      const authProvider = authProviderFor?.(ctx?.model, ctx);
       const search = authProvider ? createKiroSearchTool({ ...options, authProvider }) : tool;
       const result = await search.execute(params, signal);
       return { content: [{ type: "text", text: result.text }], details: { provider: "kiro" } };

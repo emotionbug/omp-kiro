@@ -109,3 +109,21 @@ test("standalone API-key login reads stdin and never prints the key", async (t) 
     return true;
   });
 });
+
+test("login outside a terminal requires an account name and writes nothing", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "omp-kiro-login-account-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const authFile = join(directory, "auth.sqlite3");
+  const preload = "data:text/javascript,globalThis.fetch=()=>{throw new Error('unexpected request')}";
+  const env = { ...process.env, KIRO_API_KEY: "" };
+  for (const command of [["login", "--provider", "api-key"], ["auth", "import-cli"]]) {
+    const child = run(process.execPath, ["--import", preload, entry, ...command, "--auth-file", authFile], { env, timeout: 10000 });
+    child.child.stdin.end("ksk_fixture-not-a-real-key\n");
+    await assert.rejects(child, (error) => {
+      assert.match(error.stderr, /named account: pass --account <name>/);
+      return true;
+    });
+  }
+  const status = await run(process.execPath, [entry, "auth", "status", "--auth-file", authFile, "--json"], { env, timeout: 10000 });
+  assert.equal(JSON.parse(status.stdout).loggedIn, false);
+});

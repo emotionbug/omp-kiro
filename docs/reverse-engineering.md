@@ -262,3 +262,14 @@ Two OMP sessions on `kiro-http/claude-opus-5.5` ended with `stopReason=error`: o
 - OMP's agent loop resolves a returned call by advertised name, `customWireName`, then the host's fallback resolver (`xd://` device mounts called by top-level name); otherwise it returns a `Tool … not found` result with suggestions. Rejecting unadvertised names in the provider pre-empted that contract and discarded the turn.
 
 The transport now maps union error member names through the same table for both frame forms, returns unadvertised tool calls to OMP, and projects their history names to `dummy` with the native placeholder specification only when needed. Malformed/incomplete tool calls and CRC/frame errors remain terminal. These are static source/artifact findings plus controlled fixtures; no live overload or unadvertised-tool generation probe was spent.
+
+## Foreign tool-use IDs (0.8.0)
+
+An OMP session switched from Codex to `kiro-http/claude-opus-5.5` received HTTP 400 for every turn on two accounts. Its 49 historical tool calls were all paired with results, but every ID was a 91-character Codex Responses composite `call_…|fc_…`, which the transport forwarded verbatim as `toolUseId` on both the history tool use and its result.
+
+A controlled live probe on the managed login of the development machine sent two minimal `claude-haiku-4.5` requests that differed only in that ID: a history tool use of the built-in `read` tool, its result, and a one-word instruction.
+
+- 91-character ID containing `|`: HTTP 400 `com.amazon.kiro.runtimeservice#ValidationException: Invalid tool use format.`
+- The same ID replaced by a 49-character `[A-Za-z0-9_-]` value: completed normally.
+
+OMP's own built-in Kiro provider (`packages/ai/src/providers/kiro/transform.ts` at oh-my-pi `051aa02e0b`) normalizes tool-call IDs to 1–64 `[a-zA-Z0-9_-]` through its shared `transformMessages` pipeline before building `toolUseId`. The probe did not separate length from character set; the transport applies both bounds. A valid ID passes unchanged; any other ID becomes its first 47 characters with invalid characters replaced by `_`, plus `_` and 16 base64url characters of its SHA-256, applied identically to the tool use and its result so pairing survives and distinct sources do not collide.
