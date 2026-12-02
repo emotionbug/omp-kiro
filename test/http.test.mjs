@@ -173,17 +173,52 @@ test("developer instructions retain labels and order across a native tool handof
   );
 });
 
-test("developer instructions cannot manufacture a turn after an assistant response", () => {
-  assert.throws(() => buildHttpRequest({
-    model: "model",
-    context: {
-      messages: [
-        { role: "user", content: "Original request" },
-        { role: "assistant", content: "Completed response" },
-        { role: "developer", content: "A later instruction" },
-      ],
-    },
-  }), /must end with a user message or actual tool results/);
+test("an OMP reminder or continuation after an answer becomes the current Kiro user turn", () => {
+  const answered = [
+    { role: "user", content: "Original request" },
+    { role: "assistant", content: "Completed response" },
+  ];
+  // OMP's todo reminder appends a developer message, then continues the agent.
+  const reminder = buildHttpRequest({ model: "model", context: { messages: [
+    ...answered, { role: "developer", content: "Finish the open todo" },
+  ] } });
+  assert.deepEqual(reminder.conversationState.history.map((entry) => Object.keys(entry)[0]),
+    ["userInputMessage", "assistantResponseMessage"]);
+  assert.equal(reminder.conversationState.currentMessage.userInputMessage.content,
+    "[Developer instructions at conversation message 3]\nFinish the open todo");
+  const continued = buildHttpRequest({ model: "model", context: { messages: answered } });
+  assert.equal(continued.conversationState.history.length, 2);
+  assert.equal(continued.conversationState.currentMessage.userInputMessage.content, "Please proceed with the task.");
+});
+
+test("every tool call reaches Kiro with exactly one result, and stray results never do", () => {
+  const call = (id) => ({ type: "toolCall", id, name: "read", arguments: { path: id } });
+  const result = (id, text, isError = false) => ({ role: "toolResult", toolCallId: id, toolName: "read", content: text, isError });
+  const body = buildHttpRequest({ model: "model", context: { tools: context.tools, messages: [
+    { role: "assistant", content: [call("a")] },
+    { role: "user", content: "next" },
+    { role: "assistant", content: [{ type: "text", text: "Answer" }, call("b")] },
+    result("b", "b result"),
+    result("a", "late a"),
+    result("b", "duplicate b"),
+    result("x", "stray"),
+    { role: "assistant", stopReason: "aborted", content: [{ type: "thinking", thinking: "half" }] },
+    { role: "assistant", stopReason: "aborted", content: [{ type: "text", text: "Reading" }, call("c")] },
+  ] } });
+  const { history, currentMessage } = body.conversationState;
+  const results = (input) => input.userInputMessageContext?.toolResults
+    ?.map(({ toolUseId, content, status }) => [toolUseId, content[0].text, status]);
+  assert.deepEqual(history.map((entry) => Object.keys(entry)[0]), [
+    "userInputMessage", "assistantResponseMessage", "userInputMessage", "assistantResponseMessage",
+    "userInputMessage", "assistantResponseMessage",
+  ]);
+  assert.equal(history[0].userInputMessage.content, "Please proceed with the task.");
+  assert.deepEqual(results(history[2].userInputMessage), [["a", "late a", "success"]]);
+  assert.equal(history[2].userInputMessage.content, "next");
+  assert.deepEqual(results(history[4].userInputMessage), [["b", "b result", "success"]]);
+  assert.equal(history[4].userInputMessage.content, '<stale-tool-result tool="read" id="x">\nstray\n</stale-tool-result>');
+  assert.equal(history[5].assistantResponseMessage.content, "Reading");
+  assert.deepEqual(results(currentMessage.userInputMessage), [["c", "aborted", "error"]]);
 });
 
 test("effort changes only native additional request fields, not instructions or history", () => {
@@ -553,17 +588,6 @@ test("image-only user input uses the native prompt; unsupported current MIME fai
   });
   assert.equal(request("image/png").conversationState.currentMessage.userInputMessage.content, "Please proceed with the task.");
   assert.throws(() => request("image/bmp"), /Kiro does not support image type: image\/bmp/);
-});
-
-test("assistant-final transcripts fail explicitly", () => {
-  assert.throws(
-    () =>
-      buildHttpRequest({
-        model: "model",
-        context: { messages: [{ role: "assistant", content: "done" }] },
-      }),
-    /must end/,
-  );
 });
 
 test("tool output is capped by UTF-8 bytes, with a code-point-safe marker included", () => {

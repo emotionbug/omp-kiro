@@ -175,6 +175,72 @@ function wireToolUseId(id) {
   return `${value.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 47)}_${hash}`;
 }
 
+const hasAssistantText = (message) => typeof message.content === "string"
+  ? message.content.length > 0
+  : (message.content ?? []).some((block) => block.type === "text" && block.text);
+
+/**
+ * OMP's own Kiro provider repairs the transcript before grouping turns
+ * (`transformMessages`); Kiro rejects unanswered tool uses and stray results.
+ * Every tool call gets exactly one result before the next assistant turn,
+ * pulled from later in the transcript or synthesized; turns with neither
+ * text nor tool calls are dropped; results without an open call are dropped,
+ * or kept as a stale note when no call is waiting.
+ */
+function pairToolResults(messages) {
+  const results = new Map();
+  messages.forEach((message, index) => {
+    if (message.role !== "toolResult") return;
+    if (!results.has(message.toolCallId)) results.set(message.toolCallId, []);
+    results.get(message.toolCallId).push({ index, message, used: false });
+  });
+  const called = new Set(messages.flatMap((message) => message.role === "assistant" && Array.isArray(message.content)
+    ? message.content.filter((block) => block.type === "toolCall").map((block) => block.id) : []));
+  const output = [];
+  let pending = [];
+  const flush = () => {
+    for (const { call, aborted, after } of pending) {
+      const entry = results.get(call.id)?.find((result) => !result.used && result.index > after);
+      if (entry) entry.used = true;
+      output.push(entry?.message ?? {
+        role: "toolResult", toolCallId: call.id, toolName: call.name,
+        content: aborted ? "aborted" : "No result provided", isError: true,
+      });
+    }
+    pending = [];
+  };
+  messages.forEach((message, index) => {
+    if (message.role === "assistant") {
+      flush();
+      const calls = typeof message.content === "string"
+        ? [] : (message.content ?? []).filter((block) => block.type === "toolCall");
+      if (!calls.length && !hasAssistantText(message)) return;
+      output.push(message);
+      const aborted = message.stopReason === "error" || message.stopReason === "aborted";
+      pending = calls.map((call) => ({ call, aborted, after: index }));
+    } else if (message.role === "toolResult") {
+      const entry = results.get(message.toolCallId).find((result) => result.index === index);
+      if (entry.used) return;
+      const slot = pending.findIndex(({ call }) => call.id === message.toolCallId);
+      if (slot >= 0) {
+        entry.used = true;
+        pending.splice(slot, 1);
+        output.push(message);
+      } else if (!pending.length && !called.has(message.toolCallId)) {
+        // Compaction can drop a call but keep its result: keep what the tool returned as plain user text.
+        const text = textContent(message).trim();
+        if (text)
+          output.push({
+            role: "user",
+            content: `<stale-tool-result tool="${message.toolName ?? ""}" id="${message.toolCallId}"${message.isError ? " is-error=\"true\"" : ""}>\n${text}\n</stale-tool-result>`,
+          });
+      }
+    } else output.push(message);
+  });
+  flush();
+  return output;
+}
+
 function prepareHttpRequest({
   model, context, contextWindow, cwd, sessionId, provider = "kiro-http", route, modelRequestFieldsSchema, reasoning, disableReasoning, forceReasoningOff,
 }) {
@@ -182,12 +248,13 @@ function prepareHttpRequest({
     reasoning, disableReasoning, forceReasoningOff,
   });
   const messages = [];
+  const transcript = pairToolResults(context.messages);
   const historicalResults = [];
   const currentResults = [];
   const historicalImageUsers = new Set();
   const currentImages = [];
   const toolImages = [];
-  const lastAssistant = context.messages.findLastIndex((message) => message.role === "assistant");
+  const lastAssistant = transcript.findLastIndex((message) => message.role === "assistant");
   let currentUserHasImages = false;
   const advertised = new Set((context.tools ?? []).map((tool) => tool.name));
   let placeholderUsed = false;
@@ -195,7 +262,7 @@ function prepareHttpRequest({
     ? context.systemPrompt.join("\n\n")
     : context.systemPrompt;
   const userMessage = (content = "") => ({ content, modelId: model, origin: "KIRO_CLI" });
-  for (const [index, message] of context.messages.entries()) {
+  for (const [index, message] of transcript.entries()) {
     const isCurrent = index > lastAssistant;
     const content = textContent(message, provider);
     if (message.role === "user" || message.role === "developer") {
@@ -230,6 +297,8 @@ function prepareHttpRequest({
                 };
               });
       const reasoningContent = replayableReasoning(message, model, provider, route);
+      // Kiro history opens on a user turn.
+      if (!messages.length) messages.push({ userInputMessage: userMessage() });
       const previous = messages.at(-1)?.assistantResponseMessage;
       if (previous) {
         previous.content += `${previous.content && content ? "\n\n" : ""}${content}`;
@@ -267,10 +336,10 @@ function prepareHttpRequest({
       throw new KiroHttpError(`Unsupported Kiro HTTP message role: ${message.role}`);
     }
   }
+  // A turn can end on an assistant answer (OMP continuing a task) or on
+  // developer reminders after it; Kiro still needs a current user input.
+  if (!messages.length || messages.at(-1).assistantResponseMessage) messages.push({ userInputMessage: userMessage() });
   const currentMessage = messages.pop();
-  const lastInput = context.messages.findLast((message) => message.role !== "developer");
-  if (!currentMessage?.userInputMessage || !["user", "toolResult"].includes(lastInput?.role))
-    throw new KiroHttpError("Kiro HTTP turn must end with a user message or actual tool results.");
   const current = currentMessage.userInputMessage;
   for (const user of historicalImageUsers) if (!user.content) user.content = HISTORICAL_IMAGE;
   const imageOnlyCurrentUser = currentUserHasImages && !current.content;
@@ -281,6 +350,9 @@ function prepareHttpRequest({
     const firstInput = messages.find((message) => message.userInputMessage)?.userInputMessage ?? current;
     firstInput.content = `[System instructions]\n${systemPrompt}\n\n${firstInput.content}`;
   }
+  for (const { userInputMessage: input } of messages)
+    if (input && !input.content.trim() && !input.userInputMessageContext?.toolResults?.length)
+      input.content = CONTINUATION_PROMPT;
   const historicalImageContent = imageOnlyCurrentUser ? current.content + HISTORICAL_IMAGE : undefined;
   if (!current.content.trim() && !currentResults.length) current.content = CONTINUATION_PROMPT;
   for (const image of toolImages) currentImages.push(image);
