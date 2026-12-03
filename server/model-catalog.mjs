@@ -80,11 +80,21 @@ export async function readKiroModelCatalog(file, { auth } = {}) {
     typeof data.accountId !== "string" || !/^[a-f0-9]{64}$/.test(data.accountId) ||
     !Array.isArray(data.models)
   ) throw invalid("has an invalid snapshot schema");
+  validateKiroModelRows(data.models);
+  if (data.accountId !== kiroCatalogAccountId(auth))
+    throw invalid("belongs to a different managed account");
+  return data.models;
+}
+
+/** Validate real model metadata before publishing or persisting it. */
+export function validateKiroModelRows(models) {
+  if (!Array.isArray(models)) throw invalid("contains invalid model metadata");
   const ids = new Set();
-  for (const model of data.models) {
+  for (const model of models) {
+    // Model labels are rendered directly in the terminal picker.
     if (
       !record(model) || !onlyKeys(model, ["id", "name", "contextWindow", "maxTokens", "additionalModelRequestFieldsSchema", "supportedInputTypes"]) ||
-      !nonempty(model.id) || !nonempty(model.name) || ids.has(model.id) ||
+      !nonempty(model.id) || !nonempty(model.name) || /[\p{Cc}\p{Cf}]/u.test(model.id + model.name) || ids.has(model.id) ||
       (model.supportedInputTypes !== undefined && (!Array.isArray(model.supportedInputTypes) ||
         !model.supportedInputTypes.every(nonempty))) ||
       ["contextWindow", "maxTokens"].some((key) =>
@@ -99,7 +109,5 @@ export async function readKiroModelCatalog(file, { auth } = {}) {
       delete model.additionalModelRequestFieldsSchema;
     ids.add(model.id);
   }
-  if (data.accountId !== kiroCatalogAccountId(auth))
-    throw invalid("belongs to a different managed account");
-  return data.models;
+  return models;
 }

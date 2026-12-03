@@ -2,6 +2,7 @@ import { getKiroAuthStatus, loadKiroAuth } from "./auth.mjs";
 import { DEFAULT_ACCOUNT, kiroAccountTargets, listKiroAccounts, pinnedKiroTargets } from "./accounts.mjs";
 import { closeSession, openKiro } from "./bridge.mjs";
 import { discoverHttpModels } from "./http.mjs";
+import { runKiroLoginCommand } from "./login.mjs";
 import { fetchKiroUsage } from "./usage.mjs";
 import { fetchKiroProfileUsage, listKiroProfiles, selectKiroProfile } from "./profiles.mjs";
 import { USAGE_CACHE_TTL_MS } from "./usage-cache.mjs";
@@ -46,6 +47,11 @@ export function getKiroCommands({ transport = "http" } = {}) {
     },
     ...(transport === "http"
       ? [
+          {
+            name: "kiro-login",
+            description: "Sign in to a Kiro account with private device verification dialogs",
+            kind: "action",
+          },
           {
             name: "kiro-profiles",
             description: "List Kiro profiles and their reported plans and quotas",
@@ -284,8 +290,8 @@ function safeFailure(error, transport, signal) {
     unknown_profile: "The requested Kiro profile is not available to this login. Use /kiro-profiles to list profiles.",
     ambiguous_profile: "The Kiro profile name is ambiguous; select an exact profile ARN.",
     api_key_no_profiles: "Kiro API keys have no profiles.",
-    credential_disabled: "This Kiro account is signed in but can't be used. Sign in again with omp-kiro login.",
-    AUTH_DISABLED: "This Kiro account is signed in but can't be used. Sign in again with omp-kiro login.",
+    credential_disabled: "This Kiro account is signed in but can't be used. Sign in again with /kiro-login or omp-kiro login.",
+    AUTH_DISABLED: "This Kiro account is signed in but can't be used. Sign in again with /kiro-login or omp-kiro login.",
     unsupported_profile_region: "The requested Kiro profile uses an unsupported region.",
     credential_changed: "The managed credentials changed while selecting the profile. The newer login was preserved; list profiles and try again.",
   };
@@ -299,7 +305,7 @@ function safeFailure(error, transport, signal) {
     status === 403
   )
     return new KiroCommandError(
-      "Kiro authentication is missing, expired, or rejected. Run omp-kiro login (or import-cli) for the selected auth store, then try again.",
+      "Kiro authentication is missing, expired, or rejected. Use /kiro-login or run omp-kiro login for the selected auth store, then try again.",
       { code: "auth_required", status },
     );
   if (error?.code === "CANCELLED") return new DOMException("Kiro command cancelled.", "AbortError");
@@ -462,6 +468,7 @@ export async function executeKiroQuery(
 export function registerKiroCommands(pi, { transport = "http", authFile, services = {} } = {}) {
   const commands = getKiroCommands({ transport });
   const pending = new Set();
+  let loginPending = false;
   for (const event of ["session_shutdown", "session_before_switch"])
     pi.on(event, () => {
       for (const controller of pending) controller.abort();
@@ -476,6 +483,21 @@ export function registerKiroCommands(pi, { transport = "http", authFile, service
           controller.signal,
           ...(ctx.signal ? [ctx.signal] : []),
         ]);
+        if (command.name === "kiro-login") {
+          if (loginPending) {
+            pending.delete(controller);
+            ctx.ui?.notify?.("Kiro sign-in is already open.", "warning");
+            return;
+          }
+          loginPending = true;
+          try {
+            await runKiroLoginCommand(args, ctx, { authFile, signal, onLogin: services.onLogin });
+          } finally {
+            pending.delete(controller);
+            loginPending = false;
+          }
+          return;
+        }
         let result;
         let profileChanged;
         let profileNotice;
@@ -520,7 +542,11 @@ export function registerKiroCommands(pi, { transport = "http", authFile, service
         };
         try {
           signal.throwIfAborted();
-          if (command.kind === "query") {
+          if (command.name === "kiro-models" && services.refreshManualModels) {
+            const models = await services.refreshManualModels(pinned?.target.provider, signal);
+            result = { title: "Kiro models", text: models.length ? modelListText(models, String(args ?? "").trim()) :
+              "No Kiro models were available. Sign in with /kiro-login, or check /kiro-accounts for usable profiles." };
+          } else if (command.kind === "query") {
             const accountQuery = ["kiro-status", "kiro-models", "kiro-usage"].includes(command.name);
             if (accountQuery && !pinned && ctx.model?.api === "kiro-cli-http" && ctx.model.provider !== "kiro-http")
               throw new KiroCommandError("This Kiro account profile is no longer usable. Sign in again or choose another Kiro model.", {

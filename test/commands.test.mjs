@@ -3,7 +3,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { saveKiroAuth } from "../server/auth.mjs";
+import { readAuthSnapshot, readProfileCatalog, saveKiroAuth } from "../server/auth.mjs";
 import { executeKiroQuery, registerKiroCommands } from "../server/commands.mjs";
 
 function host(options = {}) {
@@ -286,4 +286,177 @@ test("HTTP catalog loads the explicitly selected store without changing environm
   assert.equal(result.text, "chosen-id — Chosen model");
   assert.equal(process.env.OMP_KIRO_AUTH_FILE, before);
   assert.doesNotMatch(result.text, /chosen-store-secret/);
+});
+
+const verification = {
+  deviceCode: "device-token-never-show",
+  userCode: "USE-THIS",
+  verificationUri: "https://app.kiro.dev/account/device",
+  verificationUriComplete: "https://app.kiro.dev/account/device?user_code=USE-THIS&secret=never-echo",
+  expiresInMilliseconds: 30_000,
+  intervalInMilliseconds: 1,
+};
+const loginProfile = "arn:aws:codewhisperer:us-east-1:123456789012:profile/assigned";
+
+async function loginCommand(t, { provider = "Google", onConsent, onCode, onWaiting, onLogin } = {}) {
+  const directory = await mkdtemp(join(tmpdir(), "omp-kiro-login-command-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const authFile = join(directory, "auth.sqlite3");
+  const workFile = join(directory, "accounts", "work.sqlite3");
+  const h = host();
+  const uiLog = [];
+  h.ctx.hasUI = true;
+  h.ctx.model = undefined;
+  h.ctx.ui = {
+    async select(title, options, { signal }) {
+      if (title.startsWith("Choose the local")) return "New named account…";
+      if (title.startsWith("Choose the Kiro")) return provider;
+      if (title.startsWith("Waiting")) {
+        if (onWaiting) return onWaiting(signal);
+        return new Promise((_, reject) => {
+          signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+        });
+      }
+      assert.fail(`Unexpected selection: ${title} (${options.length} options)`);
+    },
+    async input(title) {
+      if (title.startsWith("New Kiro account")) return "work";
+      if (title.includes("portal URL")) return "https://example.awsapps.com/start";
+      if (title.includes("issuer region")) return "us-east-1";
+      assert.fail(`Unexpected input: ${title}`);
+    },
+    async confirm(title, message, { signal }) {
+      uiLog.push({ title, message });
+      if (title === "Authorize Kiro sign-in?") return onConsent ? onConsent() : true;
+      assert.equal(title, "Kiro device verification");
+      return onCode ? onCode(signal) : true;
+    },
+    notify(message) { uiLog.push({ message }); },
+  };
+  registerKiroCommands(h.pi, { authFile, services: { onLogin } });
+  return { ...h, authFile, workFile, uiLog, run: (args = "") => h.commands.get("kiro-login").handler(args, h.ctx) };
+}
+
+test("model-free HTTP sign-in uses only native device dialogs and atomically commits the named store", async (t) => {
+  let consented = false;
+  let refreshed;
+  const h = await loginCommand(t, { provider: "GitHub", onConsent() {
+    consented = true;
+    return true;
+  }, async onLogin(account, registry, signal) {
+    assert.equal(account, "work");
+    assert.equal(registry, h.ctx.modelRegistry);
+    assert.equal(signal.aborted, false);
+    assert.equal(JSON.parse(await readAuthSnapshot({ authFile: h.workFile })).access_token, "access-token-never-show");
+    assert.equal((await readProfileCatalog({ authFile: h.workFile })).profiles[0].arn, loginProfile);
+    refreshed = true;
+  } });
+  const paths = [];
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    assert.equal(consented, true, "no network before the explicit confirmation");
+    const endpoint = new URL(url);
+    paths.push(endpoint.pathname);
+    if (endpoint.pathname === "/oauth/device/authorization") {
+      assert.equal(JSON.parse(init.body).loginProvider, "Github");
+      return Response.json(verification);
+    }
+    if (endpoint.pathname === "/oauth/device/poll")
+      return Response.json({ accessToken: "access-token-never-show", refreshToken: "refresh-token-never-show", expiresIn: 3600 });
+    assert.match(endpoint.hostname, /^management\./);
+    return Response.json({ profiles: [{ arn: loginProfile, profileName: "Assigned" }] });
+  });
+  await h.run();
+  assert.equal(refreshed, true);
+  assert.deepEqual(paths, ["/oauth/device/authorization", "/oauth/device/poll", "/", "/"]);
+  assert.equal(await readAuthSnapshot({ authFile: h.authFile }), null);
+  assert.deepEqual(h.messages, [], "device codes/results do not enter conversation messages");
+  assert.deepEqual(h.selected, [], "login does not change the session model");
+  assert.match(h.uiLog[1].message, /https:\/\/app\.kiro\.dev\/account\/device.*USE-THIS/);
+  assert.doesNotMatch(JSON.stringify(h.uiLog), /never-show|never-echo/);
+  assert.match(h.uiLog.at(-1).message, /sign-in saved for work/);
+  const acp = host();
+  registerKiroCommands(acp.pi, { transport: "acp" });
+  assert.equal(acp.commands.has("kiro-login"), false);
+});
+
+test("declined consent, unexpected arguments and cancellation do not write credentials", async (t) => {
+  let calls = 0;
+  t.mock.method(globalThis, "fetch", async () => {
+    calls++;
+    return Response.json(verification);
+  });
+  const refusal = await loginCommand(t, { onConsent: () => false });
+  await refusal.run("misplaced-secret-should-not-echo");
+  assert.doesNotMatch(JSON.stringify(refusal.uiLog), /misplaced-secret/);
+  await refusal.run();
+  assert.equal(calls, 0);
+  assert.equal(await readAuthSnapshot({ authFile: refusal.workFile }), null);
+  const cancelled = await loginCommand(t, { onWaiting: () => "Cancel sign-in" });
+  await cancelled.run();
+  assert.equal(calls, 1);
+  assert.equal(await readAuthSnapshot({ authFile: cancelled.workFile }), null);
+  assert.match(cancelled.uiLog.at(-1).message, /cancelled/);
+});
+
+test("session shutdown aborts an open verification dialog, even if a host does not resolve it", async (t) => {
+  const shown = Promise.withResolvers();
+  const h = await loginCommand(t, { onCode(signal) {
+    shown.resolve(signal);
+    return new Promise(() => {});
+  } });
+  t.mock.method(globalThis, "fetch", async () => Response.json(verification));
+  const login = h.run();
+  const signal = await shown.promise;
+  h.events.get("session_shutdown")();
+  await login;
+  assert.equal(signal.aborted, true);
+  assert.equal(await readAuthSnapshot({ authFile: h.workFile }), null);
+});
+
+test("Identity Center uses the AWS device flow, and a concurrent replacement wins the credential commit", async (t) => {
+  const h = await loginCommand(t, { provider: "AWS IAM Identity Center", async onCode() {
+    await saveKiroAuth({
+      kind: "social", provider: "google", access_token: "other-login", expires_at: "2999-01-01T00:00:00Z",
+    }, { authFile: h.workFile, replacesLogin: true });
+    return true;
+  } });
+  const paths = [];
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    const endpoint = new URL(url);
+    paths.push(endpoint.pathname);
+    if (endpoint.pathname === "/client/register") {
+      assert.equal(endpoint.host, "oidc.us-east-1.amazonaws.com");
+      return Response.json({ clientId: "fixture-client", clientSecret: "device-token-never-show" });
+    }
+    if (endpoint.pathname === "/device_authorization") {
+      assert.equal(JSON.parse(init.body).startUrl, "https://example.awsapps.com/start");
+      return Response.json({
+        userCode: "USE-THIS", deviceCode: "device-token-never-show",
+        verificationUri: "https://example.awsapps.com/start/#/device",
+        expiresIn: 30, interval: 1,
+      });
+    }
+    if (endpoint.pathname === "/token")
+      return Response.json({ accessToken: "access-token-never-show", refreshToken: "refresh-token-never-show", expiresIn: 3600 });
+    return Response.json({ profiles: [{ arn: loginProfile, profileName: "Assigned" }] });
+  });
+  await h.run();
+  assert.deepEqual(paths, ["/client/register", "/device_authorization", "/token", "/", "/"]);
+  assert.match(h.uiLog[1].message, /start\/#\/device/);
+  assert.match(h.uiLog.at(-1).message, /newer login or logout was preserved/i);
+  assert.equal(JSON.parse(await readAuthSnapshot({ authFile: h.workFile })).access_token, "other-login");
+  assert.equal(await readProfileCatalog({ authFile: h.workFile }), null);
+});
+
+test("an expired device dialog is closed and cannot commit or start polling", async (t) => {
+  const h = await loginCommand(t, { onCode: () => new Promise(() => {}) });
+  let calls = 0;
+  t.mock.method(globalThis, "fetch", async () => {
+    calls++;
+    return Response.json({ ...verification, expiresInMilliseconds: 15 });
+  });
+  await h.run();
+  assert.equal(calls, 1);
+  assert.equal(await readAuthSnapshot({ authFile: h.workFile }), null);
+  assert.match(h.uiLog.at(-1).message, /timed out/);
 });

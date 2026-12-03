@@ -5,6 +5,7 @@ import { dirname, isAbsolute, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { refreshSocial } from "./social-login.mjs";
 import { isKiroOidcRegion, refreshOidc } from "./oidc-login.mjs";
+import { kiroCatalogAccountId, validateKiroModelRows } from "./model-catalog.mjs";
 import { abortableRequest, defaultFetch, fetchWithRetry } from "./network.mjs";
 import {
   KIRO_BOOTSTRAP_REGIONS, isKiroRegion, kiroCliServiceHeaders, kiroEndpoint, kiroProfileRegions,
@@ -15,6 +16,8 @@ const refreshing = new Map();
 const apiKeySources = new WeakMap();
 const ACTIVE = "active";
 const PROFILES = "profiles";
+const MODEL_CACHE_PREFIX = "models:";
+const MAX_MODEL_CACHE_BYTES = 4 * 1024 * 1024;
 const REFRESH_LEASE = "refresh_lease";
 const LEASE_MS = 30_000;
 const LEASE_POLL_MS = 50;
@@ -219,7 +222,7 @@ function validateCredential(value) {
   return value;
 }
 
-async function readRow(id, { authFile, signal }, includeCatalog = false) {
+async function readRow(id, { authFile, signal }, relatedId, includeProfiles = false) {
   signal?.throwIfAborted();
   if (!(await exists(authFile))) return null;
   const db = await openDatabase(authFile, true);
@@ -231,11 +234,12 @@ async function readRow(id, { authFile, signal }, includeCatalog = false) {
     )
       return null;
     signal?.throwIfAborted();
-    const row = includeCatalog
-      ? db.prepare(`SELECT value, (SELECT value FROM credentials WHERE id = ?) AS catalog
-          FROM credentials WHERE id = ?`).get(PROFILES, id)
-      : db.prepare("SELECT value FROM credentials WHERE id = ?").get(id);
-    return includeCatalog ? row ?? null : row?.value ?? null;
+    if (relatedId === undefined)
+      return db.prepare("SELECT value FROM credentials WHERE id = ?").get(id)?.value ?? null;
+    return db.prepare(`SELECT (SELECT value FROM credentials WHERE id = ?) AS value,
+        (SELECT value FROM credentials WHERE id = ?) AS related
+        ${includeProfiles ? ", (SELECT value FROM credentials WHERE id = ?) AS profiles" : ""}`)
+      .get(id, relatedId, ...(includeProfiles ? [PROFILES] : []));
   } finally {
     db.close();
   }
@@ -277,12 +281,15 @@ function writeActive(db, value, expectedRaw) {
   if (Number(result.changes) !== 1) throw changedCredential();
 }
 
-function replaceLogin(db, value, expectedRaw) {
+function replaceLogin(db, value, expectedRaw, profileCatalog) {
   db.exec("BEGIN IMMEDIATE");
   try {
     writeActive(db, value, expectedRaw);
-    // A new login must not inherit the previous login's catalog or refresh lease.
-    db.prepare("DELETE FROM credentials WHERE id IN (?, ?)").run(PROFILES, REFRESH_LEASE);
+    // A new login must not inherit the previous login's catalogs or refresh lease.
+    db.prepare("DELETE FROM credentials WHERE id IN (?, ?) OR id GLOB ?")
+      .run(PROFILES, REFRESH_LEASE, `${MODEL_CACHE_PREFIX}*`);
+    if (profileCatalog !== undefined)
+      db.prepare("INSERT INTO credentials (id, value) VALUES (?, ?)").run(PROFILES, profileCatalog);
     db.exec("COMMIT");
   } catch (error) {
     if (db.inTransaction) db.exec("ROLLBACK");
@@ -292,7 +299,7 @@ function replaceLogin(db, value, expectedRaw) {
 
 export async function saveKiroAuth(
   credential,
-  { authFile = authFilePath(), expectedRaw, signal, replacesLogin = false } = {},
+  { authFile = authFilePath(), expectedRaw, signal, replacesLogin = false, profiles } = {},
 ) {
   signal?.throwIfAborted();
   validateRoute(validateCredential(credential));
@@ -300,9 +307,76 @@ export async function saveKiroAuth(
   const db = await writableDatabase(authFile);
   try {
     signal?.throwIfAborted();
-    if (replacesLogin) replaceLogin(db, value, expectedRaw);
+    if (replacesLogin) replaceLogin(db, value, expectedRaw, profiles === undefined ? undefined : profileCatalogValue(profiles));
     else writeActive(db, value, expectedRaw);
     return credential;
+  } finally {
+    db.close();
+  }
+}
+
+function modelCacheKey(profileArn, fromEnv) {
+  return MODEL_CACHE_PREFIX + (fromEnv ? "env" : profileArn ?? "api-key");
+}
+
+function modelCacheAccountId(credential, profileArn) {
+  return kiroCatalogAccountId(profileArn ? { ...credential, profile_arn: profileArn } : credential);
+}
+
+function ownsModelRoute(credential, profileArn, rawProfiles) {
+  if (!profileArn) return credential.kind === "api-key";
+  if (credential.kind === "api-key") return false;
+  profileArnFor(credential, profileArn);
+  const catalog = parseProfileCatalog(rawProfiles);
+  return catalog ? catalog.profiles.some(({ arn }) => arn === profileArn) : credential.profile_arn === profileArn;
+}
+
+/** Read only the model metadata for this currently usable route. Never refresh auth. */
+export async function readCachedKiroModels({ authFile, profileArn, useEnv, signal }) {
+  const fromEnv = envCredential(useEnv, process.env);
+  const key = modelCacheKey(profileArn, fromEnv);
+  const row = await readRow(ACTIVE, { authFile, signal }, key, Boolean(profileArn));
+  if (!row?.related || Buffer.byteLength(row.related) > MAX_MODEL_CACHE_BYTES) return undefined;
+  try {
+    const credential = fromEnv ?? validateRoute(parseCredential(row.value));
+    if (!ownsModelRoute(credential, profileArn, row.profiles)) return undefined;
+    const cached = JSON.parse(row.related);
+    if (cached?.version !== 1 || cached.accountId !== modelCacheAccountId(credential, profileArn))
+      return undefined;
+    return validateKiroModelRows(cached.models);
+  } catch {
+    // Invalid or stale metadata is a cache miss, never a replacement model.
+    return undefined;
+  }
+}
+
+/** Persist discovery only for the active login that actually served it. */
+export async function saveCachedKiroModels(models, { authFile, profileArn, useEnv, credential, signal }) {
+  validateKiroModelRows(models);
+  const fromEnv = envCredential(useEnv, process.env);
+  const row = fromEnv ? null : await readRow(ACTIVE, { authFile, signal }, PROFILES);
+  const expectedRaw = row?.value ?? null;
+  const active = fromEnv ?? validateRoute(parseCredential(expectedRaw));
+  if (active.kind !== credential.kind || active.provider !== credential.provider ||
+      active.access_token !== credential.access_token || active.refresh_token !== credential.refresh_token ||
+      (active.region !== credential.region && !(fromEnv && active.region === undefined)) ||
+      active.client_id !== credential.client_id ||
+      (credential.profile_arn ?? null) !== (profileArn ?? null) || !ownsModelRoute(active, profileArn, row?.related))
+    throw changedCredential();
+  const key = modelCacheKey(profileArn, fromEnv);
+  const value = JSON.stringify({ version: 1, accountId: modelCacheAccountId(active, profileArn), models });
+  if (Buffer.byteLength(value) > MAX_MODEL_CACHE_BYTES)
+    throw new KiroAuthError("The Kiro model catalog exceeds the managed cache size limit.");
+  const db = await writableDatabase(authFile);
+  try {
+    signal?.throwIfAborted();
+    const result = db.prepare(`INSERT INTO credentials (id, value)
+      SELECT ?, ? WHERE ? OR (
+        EXISTS (SELECT 1 FROM credentials WHERE id = ? AND value = ?) AND
+        (SELECT value FROM credentials WHERE id = ?) IS ?
+      ) ON CONFLICT(id) DO UPDATE SET value = excluded.value`)
+      .run(key, value, fromEnv ? 1 : 0, ACTIVE, expectedRaw, PROFILES, row?.related ?? null);
+    if (Number(result.changes) !== 1) throw changedCredential();
   } finally {
     db.close();
   }
@@ -335,7 +409,7 @@ export async function getKiroAuthStatus({
 export async function readKiroAccount({ authFile, useEnv, now, env = process.env, signal }) {
   signal?.throwIfAborted();
   const fromEnv = envCredential(useEnv, env);
-  const row = fromEnv ? null : await readRow(ACTIVE, { authFile, signal }, true);
+  const row = fromEnv ? null : await readRow(ACTIVE, { authFile, signal }, PROFILES);
   const credential = fromEnv ?? parseCredential(row?.value ?? null, {
     allowSignedOut: true, allowDisabled: true,
   });
@@ -344,7 +418,7 @@ export async function readKiroAccount({ authFile, useEnv, now, env = process.env
     return { status, selectedArn: null, catalog: null };
   validateRoute(credential);
   if (credential.provider === "identity-center") status.region = credential.region;
-  return { status, selectedArn: credential.profile_arn ?? null, catalog: parseProfileCatalog(row.catalog) };
+  return { status, selectedArn: credential.profile_arn ?? null, catalog: parseProfileCatalog(row.related) };
 }
 
 function credentialStatus(credential, authFile, now) {
@@ -387,14 +461,18 @@ function parseProfileCatalog(raw) {
   };
 }
 
-/** Save a listed catalog only while the login that listed it is still the store's active login. */
-export async function saveProfileCatalog(profiles, { authFile = authFilePath(), credential, signal } = {}) {
-  signal?.throwIfAborted();
-  const value = JSON.stringify({
+function profileCatalogValue(profiles) {
+  return JSON.stringify({
     version: 1,
     fetchedAt: new Date().toISOString(),
     profiles: profiles.map(({ arn, name }) => ({ arn, name })),
   });
+}
+
+/** Save a listed catalog only while the login that listed it is still the store's active login. */
+export async function saveProfileCatalog(profiles, { authFile = authFilePath(), credential, signal } = {}) {
+  signal?.throwIfAborted();
+  const value = profileCatalogValue(profiles);
   const db = await writableDatabase(authFile);
   try {
     const result = db.prepare(

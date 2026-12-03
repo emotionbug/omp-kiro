@@ -686,3 +686,70 @@ test("only matching-partition GovCloud profiles become account targets; dead gra
     { provider: "kiro-work-govteam", arn: govArn },
   ]);
 });
+
+test("manual discovery publishes live pinned and pooled rows and hydrates only current account cache offline", async (t) => {
+  const { authFile, workFile } = await stores(t);
+  setEnv(t, "OMP_KIRO_TRANSPORT", "http");
+  setEnv(t, "OMP_KIRO_DISCOVERY", "manual");
+  setEnv(t, "OMP_KIRO_AUTH_FILE", authFile);
+  setEnv(t, "OMP_KIRO_MODEL_CATALOG_FILE", undefined);
+  setEnv(t, "KIRO_API_KEY", undefined);
+  const catalog = new Map([
+    [DEFAULT_ARN, { modelId: "default/model", modelName: "Default model" }],
+    [PERSONAL_ARN, { modelId: "personal/model", modelName: "Personal model" }],
+    [TEAM_ARN, { modelId: "work/live", modelName: "Work live", supportedInputTypes: ["TEXT", "IMAGE"] }],
+  ]);
+  const calls = [];
+  let online = false;
+  t.mock.method(globalThis, "fetch", async (_url, request) => {
+    assert.equal(online, true, "startup and registry reads must be offline");
+    const { profileArn } = JSON.parse(request.body);
+    calls.push(profileArn);
+    assert.ok(catalog.has(profileArn));
+    return Response.json({ models: [catalog.get(profileArn)] });
+  });
+  const h = host();
+  await kiroExtension(h.pi);
+  assert.equal(h.providers.size, 4);
+  for (const config of h.providers.values()) {
+    assert.deepEqual(config.models, []);
+    assert.equal(config.fetchDynamicModels, undefined);
+  }
+  assert.equal(calls.length, 0);
+
+  online = true;
+  await h.commands.get("kiro-models").handler("", { hasUI: false });
+  assert.deepEqual([...calls].sort(), [...catalog.keys()].sort());
+  assert.equal(h.providers.get("kiro-http").models.length, 3);
+  assert.deepEqual(h.providers.get("kiro-work-team02").models[0].input, ["text", "image"]);
+  assert.match(h.messages.at(-1).content, /work\/live/);
+
+  online = false;
+  const cold = host();
+  await kiroExtension(cold.pi);
+  assert.equal(cold.providers.get("kiro-work-team02").models[0].id, "work/live");
+  assert.equal(cold.providers.get("kiro-http").models.length, 3);
+  assert.equal(cold.providers.get("kiro-work-team02").fetchDynamicModels, undefined);
+
+  await saveProfileCatalog([{ arn: TEAM_ARN, name: "Team" }], { authFile: workFile, credential: workLogin });
+  const afterRemoval = host();
+  await kiroExtension(afterRemoval.pi);
+  assert.equal(afterRemoval.providers.has("kiro-work-personal01"), false);
+  assert.deepEqual(afterRemoval.providers.get("kiro-http").models.map(({ id }) => id), ["default/model", "work/live"]);
+
+  // A new login with the exact same assigned ARN must not inherit old rows.
+  await saveKiroAuth({ ...workLogin, access_token: "replacement" }, {
+    authFile: workFile, replacesLogin: true, profiles: [{ arn: TEAM_ARN, name: "Team" }],
+  });
+  const replaced = host();
+  await kiroExtension(replaced.pi);
+  assert.deepEqual(replaced.providers.get("kiro-work-team02").models, []);
+  assert.deepEqual(replaced.providers.get("kiro-http").models.map(({ id }) => id), ["default/model"]);
+
+  await logoutKiroAuth({ authFile });
+  const signedOut = host();
+  await kiroExtension(signedOut.pi);
+  assert.deepEqual(signedOut.providers.get("kiro-http").models, []);
+  assert.equal(signedOut.providers.has("kiro-default-default0001"), false);
+  assert.equal(calls.length, 3);
+});

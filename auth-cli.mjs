@@ -14,6 +14,7 @@ import {
   resolveKiroApiKeyCredential,
   saveKiroAuth,
 } from "./server/auth.mjs";
+import { refreshManagedKiroCatalog } from "./server/catalog-refresh.mjs";
 import { loginSocial } from "./server/social-login.mjs";
 import { loginDevice } from "./server/oidc-login.mjs";
 import { fetchKiroProfileUsage, listKiroProfiles, selectKiroProfile } from "./server/profiles.mjs";
@@ -34,6 +35,7 @@ function usage() {
 Commands:
   login                 Sign in to a named account without invoking Kiro CLI
   accounts              List every local account, its profiles and model providers
+  models                Refresh the managed model catalog for OMP (no session required)
   auth status           Show non-secret local login status
   auth logout           Remove this plugin's active login (not CLI login)
   auth profiles         List all HTTP profiles; --usage compares their quotas
@@ -45,17 +47,18 @@ Login options:
   --flow <name>         device (default); social accounts also loopback or manual
   --start-url <url>     Identity Center start URL
   --region <region>     OIDC issuer region (default: us-east-1) or API-key service region
-  --profile <arn|name>  Select an assigned Kiro profile (login accepts an ARN)
+  --profile <arn|name>  Select an assigned profile; models scopes without changing selection
   --usage               Include per-profile plan, credits and reset (auth profiles)
   --timeout <seconds>   Overall deadline (default: 600)
 
 Storage options:
   --account <name>      Account to use. login and auth import-cli ask for it in a
-                        terminal and require it otherwise; other commands default
-                        to the default account
+                        terminal and require it otherwise; models includes all
+                        accounts unless scoped; other commands default to default
   --auth-file <path>    Default plugin SQLite file (or OMP_KIRO_AUTH_FILE)
   --database <path>     Source CLI SQLite file for auth import-cli only
-  --json                Machine-readable accounts, auth status, profiles or profile
+  --json                Machine-readable accounts, models, auth status, profiles or profile
+  --omp-json            With models only: print the flat OMP model list for a host callback
 
 Each login is an account: the default store or accounts/<name>.sqlite3 beside
 it. kiro-http/<model> uses every signed-in account profile, giving each session
@@ -151,6 +154,7 @@ export async function runAuthCli(argv = process.argv.slice(2)) {
         account: { type: "string" },
         database: { type: "string" },
         json: { type: "boolean" },
+        "omp-json": { type: "boolean" },
         help: { type: "boolean", short: "h" },
         usage: { type: "boolean" },
       },
@@ -166,16 +170,18 @@ export async function runAuthCli(argv = process.argv.slice(2)) {
     return;
   }
   const command = positionals.join(" ");
-  if (!["login", "accounts", "auth status", "auth logout", "auth import-cli", "auth profile", "auth profiles"].includes(command))
+  if (!["login", "accounts", "models", "auth status", "auth logout", "auth import-cli", "auth profile", "auth profiles"].includes(command))
     throw new Error("Unknown authentication command; use --help.");
-  if (values.json && !["accounts", "auth status", "auth profile", "auth profiles"].includes(command))
-    throw new Error("--json is supported only for accounts and auth status/profile/profiles; credentials are never printed.");
+  if (values.json && !["accounts", "models", "auth status", "auth profile", "auth profiles"].includes(command))
+    throw new Error("--json is supported only for accounts, models and auth status/profile/profiles; credentials are never printed.");
+  if (values["omp-json"] && (command !== "models" || values.json))
+    throw new Error("--omp-json is supported only for models and cannot be combined with --json.");
   if (values.usage && command !== "auth profiles")
     throw new Error("--usage is supported only for auth profiles.");
   if (values.database && command !== "auth import-cli")
     throw new Error("--database is only a source for auth import-cli.");
-  if (values.profile && !["login", "auth profile"].includes(command))
-    throw new Error("--profile is supported only for login or auth profile.");
+  if (values.profile && !["login", "models", "auth profile"].includes(command))
+    throw new Error("--profile is supported only for login, models or auth profile.");
   if (values.account !== undefined && command === "accounts")
     throw new Error("accounts lists every account; --account selects one for the other commands.");
   const defaultAuthFile = values["auth-file"] ? resolve(values["auth-file"]) : authFilePath();
@@ -229,6 +235,23 @@ export async function runAuthCli(argv = process.argv.slice(2)) {
   timer.unref();
   try {
     const signal = controller.signal;
+    if (command === "models") {
+      const catalog = await refreshManagedKiroCatalog({
+        authFile: defaultAuthFile, account: values.account, profile: values.profile, signal,
+      });
+      if (values["omp-json"]) {
+        console.log(JSON.stringify(catalog.providers.flatMap(({ provider, models }) =>
+          models.map((model) => ({ ...model, provider, api: "kiro-cli-http", baseUrl: "https://kiro-cli.invalid/" })))));
+      } else if (values.json) {
+        console.log(JSON.stringify(catalog));
+      } else {
+        for (const { provider, models } of catalog.providers)
+          for (const model of models) console.log(`${provider}/${model.id} — ${model.name}`);
+        if (catalog.providers.every(({ models }) => models.length === 0))
+          console.log("No Kiro models are available. Sign in or check your assigned profiles.");
+      }
+      return;
+    }
     if (command === "auth profiles") {
       if (values.json) {
         const query = values.usage ? fetchKiroProfileUsage : listKiroProfiles;

@@ -6,6 +6,7 @@ import { abortableRequest, isTransientNetworkError, isTlsError } from "./server/
 import { registerKiroWebSearch } from "./server/web.mjs";
 import { pinnedKiroAuth, readKiroAuth } from "./server/auth.mjs";
 import { DEFAULT_ACCOUNT, kiroAccountTargets, listKiroAccounts, pinnedKiroTargets } from "./server/accounts.mjs";
+import { cachedKiroRouteModels, pooledKiroModelRows, providerModels, refreshManagedKiroCatalog } from "./server/catalog-refresh.mjs";
 import { kiroCatalogAccountId, readKiroModelCatalog } from "./server/model-catalog.mjs";
 import { kiroThinkingConfig } from "./server/effort.mjs";
 import { createKiroPool, KiroPoolError, noKiroAccount } from "./server/pool.mjs";
@@ -210,28 +211,12 @@ function streamKiro(model, context, options = {}, transport, route) {
   return stream;
 }
 
-function providerModels(models, transport, label) {
-  return models.map(({ id, name, contextWindow, maxTokens, additionalModelRequestFieldsSchema, supportedInputTypes }) => {
-    const thinking = transport === "http" ? kiroThinkingConfig(additionalModelRequestFieldsSchema) : undefined;
-    return {
-      id,
-      name: `Kiro · ${label ? `${label} · ` : ""}${name}`,
-      reasoning: Boolean(thinking),
-      ...(thinking ? { thinking } : {}),
-      input: transport === "http" && supportedInputTypes?.includes("IMAGE") ? ["text", "image"] : ["text"],
-      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-      // ACP omits numeric limits; HTTP uses advertised limits when supplied.
-      contextWindow: contextWindow ?? 128000,
-      maxTokens: maxTokens ?? 16000,
-    };
-  });
-}
 
 /**
  * One account profile with its own auth, model catalog and native schemas.
  * `seed` is an offline snapshot catalog bound to this profile.
  */
-function accountEntry(target, seed) {
+function accountEntry(target, seed, manualDiscovery) {
   const authProvider = pinnedKiroAuth({
     authFile: target.authFile,
     profileArn: target.arn ?? undefined,
@@ -254,7 +239,9 @@ function accountEntry(target, seed) {
   };
   const refresh = (signal) => (signal ? abortableRequest(load, signal) : load());
   // Host cache hits skip fetchDynamicModels in a new process.
-  const catalog = async (signal) => models ?? refresh(signal);
+  const catalog = manualDiscovery
+    ? async (signal) => await cachedKiroRouteModels(target, { signal }) ?? []
+    : async (signal) => models ?? refresh(signal);
   const schemaFor = async (id, signal) => {
     const row = (await catalog(signal)).find((model) => model.id === id);
     if (!row)
@@ -319,6 +306,10 @@ export default async function kiroExtension(pi) {
     registerKiroCommands(pi, { transport, services: {} });
     return;
   }
+  const discovery = process.env.OMP_KIRO_DISCOVERY;
+  if (discovery !== undefined && discovery !== "manual" && discovery !== "automatic")
+    throw new Error("OMP_KIRO_DISCOVERY must be manual or automatic");
+  const manualDiscovery = discovery === "manual";
 
   // Every usable account profile, keyed by its provider ID. Entries survive
   // re-reads while their store, ARN and label stay the same.
@@ -336,7 +327,7 @@ export default async function kiroExtension(pi) {
     for (const target of targets) {
       if (entries.has(target.provider)) continue;
       const seeded = snapshotSeed && target.account === DEFAULT_ACCOUNT && (target.arn ?? null) === snapshotSeed.arn;
-      entries.set(target.provider, accountEntry(target, seeded ? snapshotSeed.models : undefined));
+      entries.set(target.provider, accountEntry(target, seeded ? snapshotSeed.models : undefined, manualDiscovery));
     }
     return targets;
   };
@@ -360,10 +351,19 @@ export default async function kiroExtension(pi) {
   // Pinned providers: the registered subset of account profiles.
   const pinned = new Map();
   const pendingPinRefresh = new Set();
+  const publishedManual = new Map();
+  const registerManual = (name, models) => {
+    // OMP replaces nonempty static catalogs, but an empty models array does
+    // not remove existing overlays. Remove that registration before clearing.
+    if (models.length === 0 && publishedManual.get(name) > 0) pi.unregisterProvider(name);
+    publishedManual.set(name, models.length);
+    pi.registerProvider(name, providerConfig({ models }));
+  };
   const reconcilePinned = async (registry, signal) => {
-    let wanted;
+    let targets, wanted;
     try {
-      wanted = new Map(pinnedKiroTargets(await syncTargets()).map((target) => [target.provider, entries.get(target.provider)]));
+      targets = await syncTargets();
+      wanted = new Map(pinnedKiroTargets(targets).map((target) => [target.provider, entries.get(target.provider)]));
     } catch {
       // An unreadable accounts directory keeps the current registrations.
       return;
@@ -379,14 +379,34 @@ export default async function kiroExtension(pi) {
       routes.delete(name);
       if (!next) {
         pendingPinRefresh.delete(name);
+        publishedManual.delete(name);
         pi.unregisterProvider(name);
       }
     }
     for (const entry of wanted.values()) {
       pinned.set(entry.target.provider, entry);
       routes.set(entry.target.provider, entry.route);
-      pi.registerProvider(entry.target.provider, providerConfig({ fetchDynamicModels: entry.discover }));
-      if (registry) pendingPinRefresh.add(entry.target.provider);
+      if (!manualDiscovery) {
+        pi.registerProvider(entry.target.provider, providerConfig({ fetchDynamicModels: entry.discover }));
+        if (registry) pendingPinRefresh.add(entry.target.provider);
+      }
+    }
+    if (manualDiscovery) {
+      const rows = await Promise.all(targets.map(async (target) => {
+        try {
+          return await cachedKiroRouteModels(target, { signal }) ?? [];
+        } catch {
+          signal?.throwIfAborted();
+          return [];
+        }
+      }));
+      signal?.throwIfAborted();
+      const byProvider = new Map(targets.map(({ provider }, index) => [provider, rows[index]]));
+      const pooled = pooledKiroModelRows(rows);
+      registerManual(provider, providerModels(pooled, "http"));
+      for (const { target } of pinned.values())
+        registerManual(target.provider, providerModels(byProvider.get(target.provider) ?? [], "http", target.label));
+      return { pooled, byProvider };
     }
     if (!registry || !pendingPinRefresh.size) return;
     // Runtime registration installs the dynamic callbacks but does not load
@@ -411,6 +431,8 @@ export default async function kiroExtension(pi) {
   // An explicit offline snapshot lists kiro-http models at startup. It is
   // bound to the default account's profile, whose pooled entry reuses it.
   const catalogFile = process.env.OMP_KIRO_MODEL_CATALOG_FILE;
+  if (manualDiscovery && catalogFile !== undefined)
+    throw new Error("Use OMP_KIRO_DISCOVERY=manual without OMP_KIRO_MODEL_CATALOG_FILE.");
   let snapshotActive = false;
   let snapshotAccountId = null;
   let models;
@@ -449,11 +471,37 @@ export default async function kiroExtension(pi) {
     if (accountId !== snapshotAccountId) useLiveCatalog();
   };
   // Startup snapshots remain authoritative until the default account changes.
-  registerProvider(models !== undefined ? { models } : { fetchDynamicModels: poolModels });
+  if (!manualDiscovery)
+    registerProvider(models !== undefined ? { models } : { fetchDynamicModels: poolModels });
   // A host may discover every dynamic registration on its startup drain.
   // A default-account snapshot cannot seed other accounts; explicitly
   // reconcile those providers with /kiro-accounts when ready to go online.
   if (catalogFile === undefined) await syncPinnedProviders();
+
+  const refreshManualModels = async (selectedProvider, signal, account) => {
+    let catalog;
+    try {
+      await refreshManagedKiroCatalog({ signal, account });
+    } finally {
+      // Keep registrations tied to the current stores even if a request
+      // failed or was cancelled after some catalog writes had committed.
+      catalog = await syncPinnedProviders();
+    }
+    return selectedProvider ? catalog?.byProvider.get(selectedProvider) ?? [] : catalog?.pooled ?? [];
+  };
+
+  const onLogin = async (account, registry, signal) => {
+    for (const [name, entry] of entries)
+      if (entry.target.account === account) entries.delete(name);
+    if (manualDiscovery) {
+      await refreshManualModels(undefined, signal, account);
+    } else {
+      if (account === DEFAULT_ACCOUNT && snapshotActive) useLiveCatalog();
+      await syncPinnedProviders(registry);
+      signal.throwIfAborted();
+      await registry.refreshProvider(provider);
+    }
+  };
 
   // kiro-http and non-Kiro models search with the session's pooled profile,
   // or else the first signed-in one, resolved once per tool call.
@@ -482,6 +530,8 @@ export default async function kiroExtension(pi) {
       onProfileChanged: async () => (snapshotActive ? useLiveCatalog() : undefined),
       pinnedTarget: (name) => pinned.get(name),
       onAccountsChanged: syncPinnedProviders,
+      onLogin,
+      ...(manualDiscovery ? { refreshManualModels } : {}),
       pool: {
         models: (signal) => pool.models(signal),
         usage: (signal) => pool.usage(signal),

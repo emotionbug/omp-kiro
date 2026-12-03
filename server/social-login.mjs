@@ -1,7 +1,7 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { createServer } from "node:http";
 import { setTimeout as delay } from "node:timers/promises";
-import { defaultFetch, fetchWithRetry, isPreconnectNetworkError, isTlsError, isTransientResponse } from "./network.mjs";
+import { abortableRequest, defaultFetch, fetchWithRetry, isPreconnectNetworkError, isTlsError, isTransientResponse } from "./network.mjs";
 import { KIRO_CLI_SOCIAL_HEADERS } from "./wire.mjs";
 
 const AUTH = "https://prod.us-east-1.auth.desktop.kiro.dev";
@@ -17,8 +17,8 @@ export class SocialLoginError extends Error {
   }
 }
 
-function fail(message) {
-  return new SocialLoginError(message);
+function fail(message, code) {
+  return new SocialLoginError(message, code);
 }
 
 function positive(value) {
@@ -29,14 +29,14 @@ function requiredString(value) {
   return typeof value === "string" && value.length > 0;
 }
 
-function scope(signal, timeoutMs, message) {
+function scope(signal, timeoutMs, message, code) {
   if (!positive(timeoutMs) || timeoutMs > 2_147_483_647)
     throw fail("Invalid authentication timeout.");
   signal?.throwIfAborted();
   const controller = new AbortController();
   const abort = () => controller.abort(signal.reason);
   signal?.addEventListener("abort", abort, { once: true });
-  const timer = setTimeout(() => controller.abort(fail(message)), timeoutMs);
+  const timer = setTimeout(() => controller.abort(fail(message, code)), timeoutMs);
   return {
     signal: controller.signal,
     close() {
@@ -44,20 +44,6 @@ function scope(signal, timeoutMs, message) {
       signal?.removeEventListener("abort", abort);
     },
   };
-}
-
-// User interaction hooks are cancellable even when a host hook ignores its signal.
-function abortable(promise, signal) {
-  signal.throwIfAborted();
-  return new Promise((resolve, reject) => {
-    const abort = () => reject(signal.reason);
-    signal.addEventListener("abort", abort, { once: true });
-    Promise.resolve(promise)
-      .then(resolve, reject)
-      .finally(() => {
-        signal.removeEventListener("abort", abort);
-      });
-  });
 }
 
 async function post(path, body, { signal, fetchImpl, requestTimeoutMs, retry }) {
@@ -210,11 +196,12 @@ async function deviceLogin(options) {
     signal,
     Math.min(result.expiresInMilliseconds, 2_147_483_647),
     "Kiro device authorization expired; start a new login.",
+    "expired_token",
   );
   try {
     const deviceOptions = { ...options, signal: device.signal };
-    await abortable(
-      onInstructions({
+    await abortableRequest(
+      () => onInstructions({
         completionMode: "device",
         authorizationUrl: verificationUrl(result.verificationUriComplete),
         verificationUri: verificationUrl(result.verificationUri),
@@ -226,8 +213,8 @@ async function deviceLogin(options) {
     let interval = result.intervalInMilliseconds;
     for (;;) {
       if (now() + interval >= expires)
-        throw fail("Kiro device authorization expired; start a new login.");
-      await abortable(sleep(interval, { signal: device.signal }), device.signal);
+        throw fail("Kiro device authorization expired; start a new login.", "expired_token");
+      await abortableRequest(() => sleep(interval, { signal: device.signal }), device.signal);
       const poll = await post(
         "/oauth/device/poll",
         {
@@ -246,9 +233,9 @@ async function deviceLogin(options) {
         interval += 5000;
         continue;
       }
-      if (status === "access_denied") throw fail("Kiro authorization was denied.");
+      if (status === "access_denied") throw fail("Kiro authorization was denied.", "access_denied");
       if (status === "expired_token" || status === "invalid_token")
-        throw fail("Kiro device authorization expired or is invalid; start a new login.");
+        throw fail("Kiro device authorization expired or is invalid; start a new login.", status);
       if (!poll.response.ok)
         throw fail(`Kiro device polling failed (HTTP ${poll.response.status}).`);
       if (!requiredString(poll.result.accessToken) || !requiredString(poll.result.refreshToken))
@@ -325,7 +312,7 @@ async function browserLogin(options) {
   const challenge = createHash("sha256").update(verifier).digest("base64url");
   const state = randomBytes(32).toString("base64url");
   let server, redirectBase, accept, reject;
-  let callback = new Promise((resolve, fail) => {
+  const callback = new Promise((resolve, fail) => {
     accept = resolve;
     reject = fail;
   });
@@ -369,8 +356,8 @@ async function browserLogin(options) {
       });
       server.requestTimeout = 5000;
       server.headersTimeout = 5000;
-      await abortable(
-        new Promise((resolve, reject) => {
+      await abortableRequest(
+        () => new Promise((resolve, reject) => {
           server.once("error", () =>
             reject(fail("Cannot bind the loopback callback port; use device or manual login.")),
           );
@@ -402,13 +389,10 @@ async function browserLogin(options) {
       redirectUri: redirectUri(),
       expiresAt: new Date(now() + timeoutMs).toISOString(),
     };
-    await abortable(onInstructions(instructions), signal);
-    if (mode === "manual") {
-      callback = abortable(requestCallback({ ...instructions, signal }), signal).then((value) =>
-        callbackCode(value, redirectUri(), state, provider),
-      );
-    }
-    const code = await abortable(callback, signal);
+    await abortableRequest(() => onInstructions(instructions), signal);
+    const code = mode === "manual"
+      ? callbackCode(await abortableRequest(() => requestCallback({ ...instructions, signal }), signal), redirectUri(), state, provider)
+      : await abortableRequest(() => callback, signal);
     const { response, result } = await post(
       "/oauth/token",
       {

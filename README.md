@@ -17,12 +17,13 @@ HTTP authentication, model discovery, and generation do not require a Kiro execu
 
 ```bash
 omp install github:emotionbug/omp-kiro
-npx github:emotionbug/omp-kiro login --account personal --provider google
-omp models kiro-http
-omp --model kiro-http/auto
+omp
+# In OMP, run /kiro-login, approve the device sign-in, then choose a model.
 ```
 
-HTTP is the plugin default: no Kiro CLI or `OMP_KIRO_TRANSPORT` setting is required. For another model, select one returned by `omp models kiro-http`, using the full `kiro-http/<model-id>` selector. No API key or change to OMP's default model is required. Start a new OMP session after installing. Every login is a named account; `kiro-http/…` spreads sessions over every signed-in account profile (see [kiro-http account pool](#kiro-http-account-pool)).
+HTTP is the plugin default: no Kiro CLI or `OMP_KIRO_TRANSPORT` setting is required. Start OMP without a model for the first sign-in. After signing in, use `/kiro-models` and `/kiro-model <id>` or start a new session with a real selector such as `omp --model kiro-http/<model-id>`. Every login is a named account; `kiro-http/…` spreads sessions over every signed-in account profile (see [kiro-http account pool](#kiro-http-account-pool)).
+
+If OMP opens its own first-run wizard, skip its provider and default-model prompts before running `/kiro-login`. Isolated hosts can set `startup.setupWizard: false` in their OMP configuration to open the composer directly.
 
 For development or the optional Paseo setup, use a local checkout instead:
 
@@ -81,6 +82,10 @@ On a host-cache hit, OMP may skip the plugin's model discovery callback entirely
 For existing managed Passession profiles, rerun [HTTP profile setup](#omp-http-profile-and-built-in-account-usage) and reload configuration to refresh effort options on existing model rows. Labels and supported user defaults are retained; stale unsupported choices are removed. Offline snapshots retain the native schema too and require the usual snapshot refresh/session reload. This support is HTTP-only; ACP behavior is unchanged.
 
 ## Independent HTTP authentication
+
+In interactive OMP, run **`/kiro-login`** without arguments, even if no Kiro model is available. Choose a new or existing local account and AWS Builder ID, IAM Identity Center, Google, or GitHub. Identity Center asks for your AWS access portal URL and issuer region. OMP asks for consent before requesting a device code (and before replacing an existing login). The verification link and code stay in native dialogs, not the chat or session history. Open the link yourself, approve that code, and return to OMP; cancel the dialog or use Escape to stop. The flow expires after ten minutes or at the device code's earlier expiry.
+
+The command saves the login and any complete profile list to the same managed store used by the CLI and refreshes OMP's model registrations. It does not start generation or switch your model. Use the standalone CLI below for headless recovery, API keys, CLI credential import, or social callback flows; never enter a key or callback URL in OMP chat or slash-command arguments.
 
 The standalone `omp-kiro` command does not invoke `kiro-cli`, read its credentials implicitly, launch an OS browser, or require an OS keychain. The default **device flow** prints an official verification link and user code. Open the link on any browser-capable device and approve it; the command polls until completion, expiry, denial, or Ctrl+C.
 
@@ -285,8 +290,9 @@ Available in OMP, including OMP-backed Passession sessions:
 | Command                 | Operation                                                    |
 | ----------------------- | ------------------------------------------------------------ |
 | `/kiro`                 | Local help and transport information                         |
+| `/kiro-login`           | HTTP only: sign in to a local account through native device verification dialogs |
 | `/kiro-status`          | HTTP login status without refreshing (every account on `kiro-http`); ACP metadata handshake |
-| `/kiro-models [filter]` | Live transport-specific model catalog (every profile's models on `kiro-http`) |
+| `/kiro-models [filter]` | Live transport-specific model catalog; in manual discovery mode, refresh OMP's pooled and pinned registrations |
 | `/kiro-model <id>`      | Change the session model on the current pinned provider; specify `<provider>/<id>` to switch providers |
 | `/kiro-usage`           | Managed HTTP account quota, credits, and reset dates (each profile's cached credits on `kiro-http`) |
 | `/kiro-profiles`        | HTTP only: list profiles and compare their reported quotas   |
@@ -296,7 +302,7 @@ Available in OMP, including OMP-backed Passession sessions:
 
 On a pinned model, `/kiro-status`, `/kiro-models` and `/kiro-usage` report that account; on `kiro-http` or a non-Kiro model they report the [account pool](#kiro-http-account-pool). `/kiro-profiles` and `/kiro-profile` act on the default account, except that a pinned API-key model explains that keys have no profiles.
 
-These commands do not start model generation. ACP and HTTP can be logged into different accounts; ACP `/kiro-usage` explicitly identifies the separate managed HTTP login. Commands do not log in automatically, purchase credits, enable overage billing, change host tool trust, or delete history. OMP's existing `/model`, `/compact`, and other host commands are not replaced.
+These commands do not start model generation. ACP and HTTP can be logged into different accounts; ACP `/kiro-usage` explicitly identifies the separate managed HTTP login. Only the human-invoked `/kiro-login` starts sign-in. The commands do not purchase credits, enable overage billing, change host tool trust, or delete history. OMP's existing `/model`, `/compact`, and other host commands are not replaced.
 
 ## Transport and limitations
 
@@ -366,6 +372,12 @@ Cancellation, TLS/certificate/protocol failures, authentication/permission failu
 The Bun bundle must be a readable regular UTF-8 PEM file containing only certificates and whitespace, between 1 byte and 4 MiB. Empty, oversized, unreadable, or malformed bundles fail closed before a network request; diagnostics never include the configured path or PEM contents. Parsing is shared and cached for the current immutable bundle path, including failures. Publish a new hash-named path and restart the host when approved roots change; do not overwrite a cached bundle. Waiting for CA loading honors caller cancellation and cannot start a request after cancellation.
 
 **Clean EOF limitation:** an abrupt stream exception or partial frame is detected, but a clean EOF exactly between valid frames has no authenticated end-of-response marker in this reconstruction. If at least one event arrived and all buffered tools are complete, it can be accepted as completion even when text was cut short. No transparent retry or complete-answer guarantee is claimed for that case.
+
+**Manual discovery for offline startup:** set `OMP_KIRO_DISCOVERY=manual` for the HTTP extension. OMP can start without making any Kiro request, including when it restores a session, lists cached models, or probes its registry. Startup loads only the real model metadata already saved for the current login and its profiles. With no such metadata, run `/kiro-login` or explicitly run `/kiro-models`; they discover models and update OMP's catalog immediately. A fresh OMP process using the same auth store can then select or resume those models without fetching its catalog at startup.
+
+For an explicit refresh without an OMP session, run `omp-kiro models` (or `node auth-cli.mjs models` from a checkout). Add `--account <name>` or `--profile <exact-name-or-arn>` to scope the refresh; `--profile` alone targets `default`. Scoped output shows the matching pinned selectors when available. `--json` groups models by provider; hosts needing an OMP model list may use `--omp-json`. The managed metadata is stored beside credentials inside the per-account SQLite stores; a replacement or logout invalidates that login's saved rows. The metadata is not a credential, proof of current service availability, or a guarantee of quota.
+
+Manual discovery does not use a wrapper-supplied catalog. Do not combine it with the legacy snapshot option below. Without `OMP_KIRO_DISCOVERY=manual`, automatic discovery remains the default.
 
 **Offline startup integration (0.4.3):** a packaged host can set the absolute `OMP_KIRO_MODEL_CATALOG_FILE` path to its real account snapshot written by `models.cmd`. Before registering HTTP models, the async OMP factory reads current managed auth **without refreshing it** and validates that snapshot. The configured snapshot is authoritative: OMP does not register a dynamic discovery callback, so host offline/background refresh cannot erase its account rows or initiate a detached live discovery. Run `models.cmd` and reload/restart the packaged OMP session to refresh registered metadata; `/kiro-models` remains an explicitly requested live query. With no explicit path, OMP retains live discovery. A bad, missing, or wrong-account configured snapshot fails closed and asks you to refresh `models.cmd`, never silently using live discovery or invented models.
 

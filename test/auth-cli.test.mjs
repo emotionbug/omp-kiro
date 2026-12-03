@@ -6,7 +6,8 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { test } from "node:test";
-import { readKiroAuth, saveKiroAuth } from "../server/auth.mjs";
+import { kiroAccountAuthFile } from "../server/accounts.mjs";
+import { readCachedKiroModels, readKiroAuth, saveKiroAuth } from "../server/auth.mjs";
 const run = promisify(execFile);
 const entry = fileURLToPath(new URL("../auth-cli.mjs", import.meta.url));
 
@@ -126,4 +127,46 @@ test("login outside a terminal requires an account name and writes nothing", asy
   }
   const status = await run(process.execPath, [entry, "auth", "status", "--auth-file", authFile, "--json"], { env, timeout: 10000 });
   assert.equal(JSON.parse(status.stdout).loggedIn, false);
+});
+
+test("standalone live refresh writes per-profile cache and offers scoped and OMP-shaped JSON", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "omp-kiro-cli-models-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const authFile = join(dir, "auth.sqlite3");
+  const workFile = kiroAccountAuthFile("work", { authFile });
+  const arn = "arn:aws:codewhisperer:eu-central-1:123456789012:profile/CLI-Work";
+  const key = "stored-refresh-never-echo";
+  const env = { ...process.env, OMP_KIRO_AUTH_FILE: authFile, OMP_KIRO_DISCOVERY: "manual", KIRO_API_KEY: "" };
+  const noNetwork = "data:text/javascript,globalThis.fetch=()=>{throw new Error('unexpected request')}";
+  const refresh = (preload, ...args) => run(process.execPath, ["--import", preload, entry, "models", ...args],
+    { env, timeout: 4000 });
+  assert.deepEqual(JSON.parse((await refresh(noNetwork, "--omp-json")).stdout), []);
+  await saveKiroAuth({
+    kind: "social", provider: "github", profile_arn: arn, access_token: "stored-access-never-echo",
+    refresh_token: key, expires_at: "2999-01-01T00:00:00Z",
+  }, { authFile: workFile, replacesLogin: true, profiles: [{ arn, name: "Work team" }] });
+  const preload = "data:text/javascript," + encodeURIComponent(`
+    globalThis.fetch = async (url, request) => {
+      if (new URL(url).hostname !== "management.eu-central-1.kiro.dev" ||
+          JSON.parse(request.body).profileArn !== "${arn}") throw new Error("wrong route");
+      return Response.json({ models: [{ modelId: "service/model", modelName: "Actual model" }] });
+    };
+  `);
+  const grouped = await refresh(preload, "--account", "work", "--profile", "Work team", "--json");
+  assert.doesNotMatch(grouped.stdout + grouped.stderr, /never-echo/);
+  const { account, providers } = JSON.parse(grouped.stdout);
+  assert.equal(account, "work");
+  assert.deepEqual(providers.map(({ provider, models }) => [provider, models[0].id]),
+    [["kiro-work-cliwork", "service/model"]]);
+  const cached = await readCachedKiroModels({ authFile: workFile, profileArn: arn });
+  assert.deepEqual(cached, [{ id: "service/model", name: "Actual model" }]);
+  const native = JSON.parse((await refresh(preload, "--omp-json")).stdout);
+  assert.deepEqual(native.map(({ provider, id, api }) => [provider, id, api]),
+    [["kiro-http", "service/model", "kiro-cli-http"], ["kiro-work-cliwork", "service/model", "kiro-cli-http"]]);
+  const failure = "data:text/javascript,globalThis.fetch=()=>new Response('secret-do-not-log',{status:403})";
+  await assert.rejects(refresh(failure, "--omp-json"), (error) => {
+    assert.equal(error.stdout, "");
+    assert.doesNotMatch(error.stderr, /secret-do-not-log/);
+    return true;
+  });
 });
