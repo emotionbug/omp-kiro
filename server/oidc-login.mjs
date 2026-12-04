@@ -4,6 +4,11 @@ import { kiroCliOidcHeaders } from "./wire.mjs";
 
 const BUILDER_START_URL = "https://view.awsapps.com/start";
 const DEVICE_GRANT = "urn:ietf:params:oauth:grant-type:device_code";
+const ROUTES = {
+  registration: "/client/register",
+  device: "/device_authorization",
+  token: "/token",
+};
 // Public AWS SSO OIDC scopes; deliberately exclude sso:account:access.
 const SCOPES = [
   "codewhisperer:completions",
@@ -57,6 +62,8 @@ const ERROR_CODES = new Map([
   ["AccessDeniedException", "access_denied"],
   ["expired_token", "expired_token"],
   ["ExpiredTokenException", "expired_token"],
+  ["RequestTimeout", "request_timeout"],
+  ["RequestTimeoutException", "request_timeout"],
   ["invalid_client", "invalid_client"],
   ["InvalidClientException", "invalid_client"],
   ["invalid_grant", "invalid_grant"],
@@ -71,6 +78,7 @@ function responseCode(response, data) {
     const mapped = ERROR_CODES.get(code.split("#").at(-1).split(":")[0]);
     if (mapped) return mapped;
   }
+  if (response.status === 408 || response.status === 504) return "request_timeout";
 }
 
 export function isKiroOidcRegion(region) {
@@ -78,22 +86,26 @@ export function isKiroOidcRegion(region) {
 }
 
 export class OidcLoginError extends Error {
-  constructor(code, message) {
+  constructor(code, message, stage) {
     super(message);
     this.name = "OidcLoginError";
     this.code = code;
+    if (stage) this.stage = stage;
   }
 }
 
-function invalid(message) {
-  return new OidcLoginError("invalid_response", message);
+function invalid(message, stage) {
+  return new OidcLoginError("invalid_response", message, stage);
 }
 
-function endpoint(region, provider) {
+function assertIssuer(region, provider) {
   if (!isKiroOidcRegion(region))
     throw new OidcLoginError("invalid_region", "Unsupported AWS SSO OIDC region.");
   if (provider === "builder-id" && region !== "us-east-1")
     throw new OidcLoginError("invalid_region", "Builder ID device login uses us-east-1.");
+}
+
+function endpoint(region) {
   return `https://oidc.${region}.amazonaws.com`;
 }
 
@@ -107,10 +119,13 @@ function inPartitionPortal(host, region) {
   return regionalPortal || /^[a-z0-9-]+\.awsapps\.com$/.test(host);
 }
 
-function portalUrl(value, region) {
+/** Normalize the official portal home URL before sending it to the issuer. */
+export function normalizeKiroOidcStartUrl(value, region, provider = "identity-center") {
+  assertIssuer(region, provider);
+  if (provider === "builder-id" && value === undefined) value = BUILDER_START_URL;
   let url;
   try {
-    url = new URL(value);
+    if (typeof value === "string") url = new URL(value);
   } catch {
     /* Handled below without echoing input. */
   }
@@ -126,11 +141,16 @@ function portalUrl(value, region) {
     url.port ||
     !inPartitionPortal(url.hostname, region) ||
     !(legacy ? path.test(url.pathname) : url.pathname === "/") ||
-    url.search ||
-    url.hash
+    url.href.includes("?") ||
+    (url.hash !== "" && url.hash !== "#/")
   )
     throw new OidcLoginError("invalid_start_url", "Use the HTTPS AWS access portal URL for the selected region.");
-  return url.href.replace(/\/$/, "");
+  // Browsers on the portal home page may have appended '#' or '#/'.
+  url.hash = "";
+  const start = url.href.replace(/\/$/, "");
+  if ((provider === "builder-id") !== (start === BUILDER_START_URL))
+    throw new OidcLoginError("invalid_start_url", "The access portal must match the selected account provider.");
+  return start;
 }
 
 function verificationUrl(value, region) {
@@ -151,7 +171,7 @@ function verificationUrl(value, region) {
       url.hostname === `device.sso.${region}.amazonaws.com`
     )
   )
-    throw invalid("OIDC returned an untrusted verification URL.");
+    throw invalid("OIDC returned an untrusted verification URL.", "device");
   return url.href;
 }
 
@@ -178,8 +198,17 @@ function options({
   return { signal, fetchImpl, now, requestTimeoutMs };
 }
 
+function requestTimedOut(error) {
+  for (let depth = 0; error && depth < 8; depth++, error = error.cause) {
+    if (error.name === "TimeoutError" || error.code === "ETIMEDOUT" || error.code === "ETIMEOUT" ||
+        error.code === "UND_ERR_CONNECT_TIMEOUT" || error.code === "UND_ERR_HEADERS_TIMEOUT" ||
+        error.code === "UND_ERR_BODY_TIMEOUT") return true;
+  }
+  return false;
+}
+
 // Do not expose upstream descriptions or fetch error messages: they may contain codes/secrets.
-async function post(base, path, body, opts, deadline = Infinity) {
+async function post(base, stage, body, opts, deadline = Infinity) {
   opts.signal?.throwIfAborted();
   const remaining = deadline - opts.now();
   if (remaining <= 0)
@@ -189,7 +218,7 @@ async function post(base, path, body, opts, deadline = Infinity) {
   let attempt = 0;
   const maxAttempts = retryPolicy(opts.retry).maxAttempts ?? 0;
   try {
-    const responseData = await fetchWithRetry(opts.fetchImpl, base + path, {
+    const responseData = await fetchWithRetry(opts.fetchImpl, base + ROUTES[stage], {
       method: "POST",
       redirect: "error",
       signal,
@@ -212,14 +241,16 @@ async function post(base, path, body, opts, deadline = Infinity) {
         let result;
         try {
           result = await response.json();
-        } catch {
+        } catch (error) {
           signal?.throwIfAborted();
           if (!response.ok && responseCode(response)) return { response, result: undefined };
-          throw invalid("OIDC returned invalid JSON.");
+          if (!(error instanceof SyntaxError)) throw error;
+          throw invalid("OIDC returned invalid JSON.", stage);
         }
         opts.signal?.throwIfAborted();
-        if (!result || typeof result !== "object" || Array.isArray(result))
-          throw invalid("OIDC returned an invalid response.");
+        if ((!result || typeof result !== "object" || Array.isArray(result)) &&
+            (response.ok || !responseCode(response, result)))
+          throw invalid("OIDC returned an invalid response.", stage);
         return { response, result };
       },
     });
@@ -227,7 +258,7 @@ async function post(base, path, body, opts, deadline = Infinity) {
     if (!response.ok) {
       const code = responseCode(response, result) ??
         (response.status === 503 || response.status === 429 ? "temporarily_unavailable" : "request_failed");
-      throw new OidcLoginError(code, `OIDC request failed (${code}, HTTP ${response.status}).`);
+      throw new OidcLoginError(code, `OIDC request failed (${code}, HTTP ${response.status}).`, stage);
     }
     return result;
   } catch (error) {
@@ -237,7 +268,7 @@ async function post(base, path, body, opts, deadline = Infinity) {
       throw new OidcLoginError("tls_error", "OIDC TLS certificate verification failed; check the approved CA configuration.");
     if (expiry?.aborted)
       throw new OidcLoginError("expired_token", "Device authorization expired; start login again.");
-    if (error.code === "ETIMEDOUT") throw new OidcLoginError("request_timeout", "OIDC request timed out.");
+    if (requestTimedOut(error)) throw new OidcLoginError("request_timeout", "OIDC request timed out.");
     throw new OidcLoginError(
       "network_error",
       "Cannot reach AWS SSO OIDC; check network/proxy connectivity.",
@@ -278,7 +309,7 @@ function tokenRecord(result, credential, now) {
     (result.refreshToken !== undefined && !text(result.refreshToken)) ||
     (!result.refreshToken && !text(credential.refresh_token))
   )
-    throw invalid("OIDC returned incomplete credentials.");
+    throw invalid("OIDC returned incomplete credentials.", "token");
   return {
     ...credential,
     access_token: result.accessToken,
@@ -306,21 +337,19 @@ export async function loginDevice({
       "invalid_provider",
       "Device login supports Builder ID or IAM Identity Center.",
     );
-  const base = endpoint(region, provider);
+  const start = normalizeKiroOidcStartUrl(startUrl ?? undefined, region, provider);
+  const base = endpoint(region);
   if (typeof onVerification !== "function")
     throw new OidcLoginError(
       "verification_required",
       "Device login requires a verification-instructions callback.",
     );
-  const start = portalUrl(startUrl ?? (provider === "builder-id" ? BUILDER_START_URL : ""), region);
-  if ((provider === "builder-id") !== (start === BUILDER_START_URL))
-    throw new OidcLoginError(
-      "invalid_start_url",
-      "The access portal must match the selected account provider.",
-    );
+  // Interactive login should surface persistent DNS/proxy failures rather than
+  // retrying until the device dialog's outer lifetime expires.
+  opts.retry = { maxAttempts: retryPolicy().maxAttempts ?? 2 };
   const registration = await post(
     base,
-    "/client/register",
+    "registration",
     {
       clientName: "Kiro CLI",
       clientType: "public",
@@ -329,7 +358,7 @@ export async function loginDevice({
     opts,
   );
   if (!text(registration.clientId) || !text(registration.clientSecret))
-    throw invalid("OIDC returned an incomplete client registration.");
+    throw invalid("OIDC returned an incomplete client registration.", "registration");
   let registrationExpiresAt;
   if (registration.clientSecretExpiresAt !== undefined) {
     const expiry = registration.clientSecretExpiresAt * 1000;
@@ -339,18 +368,18 @@ export async function loginDevice({
       expiry <= opts.now() ||
       expiry > 8640000000000000
     )
-      throw invalid("OIDC returned an expired or invalid client registration.");
+      throw invalid("OIDC returned an expired or invalid client registration.", "registration");
     registrationExpiresAt = new Date(expiry).toISOString();
   }
   const client = { clientId: registration.clientId, clientSecret: registration.clientSecret };
-  const device = await post(base, "/device_authorization", { ...client, startUrl: start }, opts);
+  const device = await post(base, "device", { ...client, startUrl: start }, opts);
   if (
     !text(device.deviceCode) ||
     !text(device.userCode) ||
     !seconds(device.expiresIn, 3600) ||
     (device.interval !== undefined && !seconds(device.interval, 3600))
   )
-    throw invalid("OIDC returned invalid device authorization parameters.");
+    throw invalid("OIDC returned invalid device authorization parameters.", "device");
   const deadline = opts.now() + device.expiresIn * 1000;
   let interval = (device.interval ?? 5) * 1000;
   await verificationCallback(
@@ -389,7 +418,7 @@ export async function loginDevice({
     try {
       const result = await post(
         base,
-        "/token",
+        "token",
         {
           ...client,
           deviceCode: device.deviceCode,
@@ -436,7 +465,8 @@ export async function refreshOidc({ credential, signal, fetchImpl, now, requestT
       "invalid_credential",
       "OIDC refresh needs a registered client and refresh credential; log in again.",
     );
-  const base = endpoint(credential.region, credential.provider);
+  assertIssuer(credential.region, credential.provider);
+  const base = endpoint(credential.region);
   if (
     credential.registration_expires_at !== undefined &&
     !(Date.parse(credential.registration_expires_at) > opts.now())
@@ -449,7 +479,7 @@ export async function refreshOidc({ credential, signal, fetchImpl, now, requestT
     return tokenRecord(
       await post(
         base,
-        "/token",
+        "token",
         {
           clientId: credential.client_id,
           clientSecret: credential.client_secret,

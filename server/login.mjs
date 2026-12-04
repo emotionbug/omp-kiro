@@ -1,8 +1,8 @@
 import { DEFAULT_ACCOUNT, kiroAccountAuthFile, listKiroAccounts } from "./accounts.mjs";
 import { authFilePath, queryKiroProfiles, readAuthSnapshot, saveKiroAuth } from "./auth.mjs";
 import { abortableRequest } from "./network.mjs";
-import { isKiroOidcRegion, loginDevice } from "./oidc-login.mjs";
-import { loginSocial } from "./social-login.mjs";
+import { loginDevice, normalizeKiroOidcStartUrl, OidcLoginError } from "./oidc-login.mjs";
+import { loginSocial, SocialLoginError } from "./social-login.mjs";
 import { createUsageCache, kiroUsageCacheFile } from "./usage-cache.mjs";
 import { kiroProfileRegions } from "./wire.mjs";
 
@@ -16,20 +16,55 @@ const TIMEOUT_MS = 600_000;
 const cancelled = () => new DOMException("Kiro sign-in cancelled.", "AbortError");
 const timedOut = () => new DOMException("Kiro sign-in timed out.", "TimeoutError");
 
-class KiroLoginError extends Error {}
+class KiroLoginError extends Error {
+  constructor(message, reason) {
+    super(message);
+    this.reason = reason;
+  }
+}
 
-/** A safe public message for a device-login failure; never surface arbitrary upstream errors. */
+const failureLabels = new Map([
+  ["invalid_account", "Enter a local account name with 1–32 lowercase letters, digits or inner hyphens; http and cli are reserved."],
+  ["invalid_start_url", "Enter the HTTPS AWS access portal URL for the selected issuer region."],
+  ["invalid_region", "Enter a supported AWS IAM Identity Center issuer region."],
+  ["access_denied", "Kiro sign-in was denied. No login was changed."],
+  ["expired", "Kiro sign-in timed out. Start a new sign-in."],
+  ["tls_error", "Could not verify the AWS OIDC TLS connection. Check your approved CA configuration."],
+  ["network_error", "Could not reach AWS OIDC. Check your network and proxy configuration."],
+  ["request_timeout", "An AWS OIDC request timed out. Check your connection and try again."],
+  ["oidc_registration", "AWS OIDC client registration did not complete. Check your issuer region and organization access."],
+  ["oidc_device", "AWS OIDC device authorization did not complete. Check your access portal URL and issuer region."],
+  ["oidc_token", "AWS OIDC did not issue usable credentials. Check that you approved the device request and try again."],
+]);
+const oidcStages = new Map([
+  ["registration", "oidc_registration"],
+  ["device", "oidc_device"],
+  ["token", "oidc_token"],
+]);
+
+function loginFailureReason(error) {
+  if (error instanceof DOMException && error.name === "TimeoutError") return "expired";
+  if (error instanceof KiroLoginError) return error.reason;
+  if (!(error instanceof OidcLoginError || error instanceof SocialLoginError)) return;
+  const { code } = error;
+  if (code === "expired_token") return "expired";
+  if (code === "access_denied") return code;
+  if (error instanceof OidcLoginError) {
+    if (code === "invalid_start_url" || code === "invalid_region" || code === "tls_error" ||
+        code === "request_timeout" || code === "network_error") return code;
+    return oidcStages.get(error.stage);
+  }
+}
+
+/** Only fixed messages and closed reason codes can reach the sign-in UI. */
 export function kiroLoginFailure(error) {
-  if (error?.name === "AbortError") return "Kiro sign-in cancelled. No login was changed.";
-  if (error?.name === "TimeoutError" || error?.code === "expired_token")
-    return "Kiro sign-in timed out. Start a new sign-in.";
+  const reason = loginFailureReason(error);
+  if (failureLabels.has(reason)) return { reason, label: failureLabels.get(reason) };
+  if (error?.name === "AbortError") return { label: "Kiro sign-in cancelled. No login was changed." };
   if (error?.code === "credential_changed")
-    return "The account changed during sign-in. The newer login or logout was preserved.";
-  if (error?.code === "invalid_start_url") return "Enter the HTTPS AWS access portal URL for the selected issuer region.";
-  if (error?.code === "invalid_region") return "Enter a supported AWS IAM Identity Center issuer region.";
-  if (error?.code === "access_denied") return "Kiro sign-in was denied. No login was changed.";
-  if (error instanceof KiroLoginError) return error.message;
-  return "Kiro sign-in did not complete. Check the connection and approved CA, then try again.";
+    return { label: "The account changed during sign-in. The newer login or logout was preserved." };
+  if (error instanceof KiroLoginError) return { label: error.message };
+  return { label: "Kiro sign-in did not complete. Check your SSO settings, approval and network, then retry." };
 }
 
 /** Device login plus one atomic credential/profile transaction in the CLI's account store. */
@@ -45,11 +80,10 @@ export async function loginKiroAccount({
   try {
     targetFile = kiroAccountAuthFile(account, { authFile });
   } catch {
-    throw new KiroLoginError("Account names use 1–32 lowercase letters, digits or inner hyphens; http and cli are reserved.");
+    throw new KiroLoginError(failureLabels.get("invalid_account"), "invalid_account");
   }
   const needsPortal = provider === "identity-center";
-  if (needsPortal && (typeof startUrl !== "string" || !startUrl || !isKiroOidcRegion(region)))
-    throw new KiroLoginError("Enter the Identity Center access portal URL and supported AWS issuer region.");
+  if (needsPortal) startUrl = normalizeKiroOidcStartUrl(startUrl, region);
   const timeout = AbortSignal.timeout(TIMEOUT_MS);
   signal = signal ? AbortSignal.any([signal, timeout]) : timeout;
   const expectedRaw = await readAuthSnapshot({ authFile: targetFile, signal });
@@ -64,7 +98,8 @@ export async function loginKiroAccount({
     const deviceRoute = url.hash.split("?")[0];
     url.hash = /^#\/device\/?$/.test(deviceRoute) ? deviceRoute : "";
     if (!/^[a-zA-Z0-9-]{4,32}$/.test(userCode) || url.href.length > 512)
-      throw new KiroLoginError("Kiro returned invalid verification instructions.");
+      throw new KiroLoginError("Kiro returned invalid verification instructions.",
+        needsPortal || provider === "builder-id" ? "oidc_device" : undefined);
     const remaining = Date.parse(expiresAt) - Date.now();
     if (!(remaining > 0)) throw timedOut();
     const verificationSignal = AbortSignal.any([signal, AbortSignal.timeout(Math.min(remaining, TIMEOUT_MS))]);
@@ -85,9 +120,11 @@ export async function loginKiroAccount({
   }
   const complete = listed?.complete === true;
   const profiles = listed?.profiles ?? [];
+  let profileCount = Number(Boolean(credential.profile_arn));
   if (complete) {
     const regions = kiroProfileRegions(credential);
     const routableProfiles = profiles.filter(({ region }) => regions.includes(region));
+    profileCount = routableProfiles.length;
     let selectedArn = routableProfiles.find(({ arn }) => arn === credential.profile_arn)?.arn ??
       (routableProfiles.length === 1 ? routableProfiles[0].arn : null);
     if (routableProfiles.length > 1 && selectProfile) {
@@ -111,8 +148,7 @@ export async function loginKiroAccount({
   }
   return {
     account,
-    profileCount: complete ? profiles.filter(({ region }) => kiroProfileRegions(credential).includes(region)).length :
-      Number(Boolean(credential.profile_arn)),
+    profileCount,
     profileLookupIncomplete: !complete,
     envOverride: account === DEFAULT_ACCOUNT && Boolean(process.env.KIRO_API_KEY),
     usageCacheIncomplete,
@@ -202,12 +238,12 @@ export async function runKiroLoginCommand(args, ctx, { authFile = authFilePath()
       saved.profileLookupIncomplete && "Profile lookup was incomplete; run /kiro-profiles or the CLI for account recovery.",
       saved.envOverride && "KIRO_API_KEY still takes precedence for the default account.",
       saved.usageCacheIncomplete && "Cached usage could not be cleared.",
-      !saved.profileCount && "No Kiro profile was available for this login.",
+      !saved.profileLookupIncomplete && !saved.profileCount && "No Kiro profile was available for this login.",
     ].filter(Boolean);
     notify(`Kiro sign-in saved for ${saved.account}. ${warnings.join(" ") || "Use /kiro-model to choose a model."}`, warnings.length ? "warning" : "info");
   } catch (error) {
     if (saved) notify(`Kiro sign-in saved for ${saved.account}, but model refresh did not finish. Run /kiro-models to retry.`, "warning");
-    else notify(kiroLoginFailure(error), error?.name === "AbortError" ? "info" : "error");
+    else notify(kiroLoginFailure(error).label, error?.name === "AbortError" ? "info" : "error");
   } finally {
     endPolling();
   }

@@ -5,7 +5,8 @@ import { createInterface } from "node:readline";
 import { pathToFileURL } from "node:url";
 import { kiroAccountAuthFile } from "./server/accounts.mjs";
 import { authFilePath } from "./server/auth.mjs";
-import { loginKiroAccount } from "./server/login.mjs";
+import { kiroLoginFailure, loginKiroAccount } from "./server/login.mjs";
+import { isKiroOidcRegion, normalizeKiroOidcStartUrl, OidcLoginError } from "./server/oidc-login.mjs";
 import { refreshManagedKiroCatalog } from "./server/catalog-refresh.mjs";
 
 const providers = [
@@ -16,8 +17,10 @@ const providers = [
 ];
 
 export async function setupDevice({ input, output, signal, authFile = authFilePath(), login = loginKiroAccount, refresh = refreshManagedKiroCatalog }) {
+  const v2 = process.env.PASSESSION_SETUP_UI_VERSION === "2";
   const closed = new AbortController();
-  signal = AbortSignal.any([signal, closed.signal]);
+  const connected = AbortSignal.any([signal, closed.signal]);
+  signal = AbortSignal.any([connected, AbortSignal.timeout(10 * 60 * 1000)]);
   const lines = createInterface({ input, crlfDelay: Infinity, terminal: false });
   let pending;
   const cancel = () => closed.abort(new Error("Device setup closed"));
@@ -35,12 +38,15 @@ export async function setupDevice({ input, output, signal, authFile = authFilePa
     } catch { cancel(); }
   });
   function publish(kind, label, fields = {}) {
-    signal.throwIfAborted();
+    (kind === "verify" ? signal : connected).throwIfAborted();
     const step = { id: randomUUID(), kind, label, ...fields };
     output.write(`${JSON.stringify(step)}\n`);
-    return step.id;
   }
-  async function ask(kind, label, options) {
+  function finish(kind, label, reason, refreshNeeded) {
+    publish(kind, label, { refreshNeeded, reason: v2 ? reason : undefined });
+  }
+  const askOrdinaryInput = label => ask("input", label, undefined, v2 ? { masked: false } : undefined);
+  async function ask(kind, label, options, fields) {
     let abort;
     try {
       return await new Promise((resolve, reject) => {
@@ -50,7 +56,7 @@ export async function setupDevice({ input, output, signal, authFile = authFilePa
         const id = randomUUID();
         pending = { id, options, resolve };
         signal.throwIfAborted();
-        output.write(`${JSON.stringify({ id, kind, label, options })}\n`);
+        output.write(`${JSON.stringify({ id, kind, label, options, ...fields })}\n`);
       });
     } finally {
       if (abort) signal.removeEventListener("abort", abort);
@@ -58,15 +64,40 @@ export async function setupDevice({ input, output, signal, authFile = authFilePa
     }
   }
   try {
-    const account = (await ask("input", "Name for this Kiro login (for example, work). Use lowercase letters, digits or inner hyphens.")).trim();
-    try { kiroAccountAuthFile(account, { authFile }); } catch {
-      publish("error", "Invalid account name. Use 1–32 lowercase letters, digits or inner hyphens; http and cli are reserved.");
-      return;
+    const accountHint = "Use 1–32 lowercase letters, digits or inner hyphens; http and cli are reserved.";
+    let accountLabel = `Name for this local Kiro login (for example, work). ${accountHint}`;
+    let account;
+    for (;;) {
+      account = (await askOrdinaryInput(accountLabel)).trim();
+      try {
+        kiroAccountAuthFile(account, { authFile });
+        break;
+      } catch {
+        accountLabel = `Invalid account name. ${accountHint}`;
+      }
     }
     const provider = await ask("select", "Sign in to Kiro with", providers);
-    const enterprise = provider === "identity-center";
-    const startUrl = enterprise ? (await ask("input", "Company IAM Identity Center start URL (HTTPS)")).trim() : undefined;
-    const region = enterprise ? (await ask("input", "IAM Identity Center issuer region (for example, us-east-1)")).trim() : undefined;
+    let startUrl, region;
+    if (provider === "identity-center") {
+      let urlLabel = "Company IAM Identity Center HTTPS access portal URL (for example, https://your-portal.awsapps.com/start)";
+      const regionHint = "Use the region where IAM Identity Center is configured, not the Kiro model region (for example, us-east-1).";
+      for (;;) {
+        startUrl = (await askOrdinaryInput(urlLabel)).trim();
+        let regionLabel = `IAM Identity Center issuer region. ${regionHint}`;
+        for (;;) {
+          region = (await askOrdinaryInput(regionLabel)).trim();
+          if (isKiroOidcRegion(region)) break;
+          regionLabel = `Unsupported IAM Identity Center issuer region. ${regionHint}`;
+        }
+        try {
+          startUrl = normalizeKiroOidcStartUrl(startUrl, region);
+          break;
+        } catch (error) {
+          if (!(error instanceof OidcLoginError) || error.code !== "invalid_start_url") throw error;
+          urlLabel = "Invalid access portal URL for the selected issuer region. Check the HTTPS portal URL and its issuer region.";
+        }
+      }
+    }
     const result = await login({
       account, provider, authFile, startUrl, region, signal,
       confirm: async ({ replacing }) => (await ask("select",
@@ -94,20 +125,33 @@ export async function setupDevice({ input, output, signal, authFile = authFilePa
         }
       },
     });
-    signal.throwIfAborted();
     if (result.profileLookupIncomplete) {
-      publish("done", "Sign-in saved. Profile lookup was incomplete; retry model refresh when your network is available.", { refreshNeeded: true });
+      finish("done", "Sign-in saved. Profile lookup was incomplete; retry Refresh models when your network is available.", "refresh_failed", true);
       return;
     }
-    try { await refresh({ authFile, account, signal }); } catch {
-      publish("done", "Sign-in saved. The model catalog could not be refreshed; retry Refresh models without signing in again.", { refreshNeeded: true });
+    if (result.profileCount === 0) {
+      finish("done", "Sign-in saved. No Kiro service profiles are available for this login. Check your Kiro access, then Refresh models.", "no_profiles");
       return;
     }
-    publish("done", "Kiro sign-in saved and account models refreshed.");
+    let hasModels;
+    try {
+      signal.throwIfAborted();
+      const { providers } = await refresh({ authFile, account, signal });
+      signal.throwIfAborted();
+      hasModels = providers.some(({ models }) => models.length > 0);
+    } catch {
+      finish("done", "Sign-in saved. The model catalog could not be refreshed; retry Refresh models without signing in again.", "refresh_failed", true);
+      return;
+    }
+    if (!hasModels) {
+      finish("done", "Sign-in saved. The available Kiro profiles returned no models. Check your Kiro access, then Refresh models.", "no_models");
+      return;
+    }
+    finish("done", "Kiro sign-in saved and account models refreshed.");
   } catch (error) {
-    if (!signal.aborted) {
-      // Upstream errors or invalid answers may contain tokens, URLs or raw input.
-      publish("error", error?.name === "AbortError" ? "Kiro sign-in cancelled." : "Kiro sign-in did not complete. Check your SSO settings, approval and network, then retry.");
+    if (!connected.aborted) {
+      const { label, reason } = kiroLoginFailure(error);
+      finish("error", label, reason);
     }
   } finally {
     lines.close();
@@ -118,5 +162,5 @@ export async function setupDevice({ input, output, signal, authFile = authFilePa
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const stop = new AbortController();
   for (const event of ["SIGINT", "SIGTERM"]) process.once(event, () => stop.abort());
-  await setupDevice({ input: process.stdin, output: process.stdout, signal: AbortSignal.any([stop.signal, AbortSignal.timeout(10 * 60 * 1000)]) });
+  await setupDevice({ input: process.stdin, output: process.stdout, signal: stop.signal });
 }

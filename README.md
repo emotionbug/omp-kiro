@@ -107,6 +107,8 @@ npx github:emotionbug/omp-kiro login --account ci --provider api-key --region eu
 
 Every login is a named account. In a terminal, `login` and `auth import-cli` ask for the name when `--account` is omitted; otherwise `--account` is required, so a second login never silently replaces the first. Logging in again under an existing name replaces that account's login; `default` names the default store. See [Multiple accounts and pinned profiles](#multiple-accounts-and-pinned-profiles).
 
+Use the region where your organization configured IAM Identity Center, not the region of a Kiro service profile. If the AWS access portal address you copied ends in `/start/#/`, you can paste it as-is. Use the portal home page, not a device verification or callback link.
+
 From a checkout, use `npm run auth -- login ...` or `node auth-cli.mjs login ...`. GitHub installation through OMP does not necessarily put the command on your shell's `PATH`; the `npx` form works independently.
 
 For social accounts where device authorization is disabled, explicitly choose another flow:
@@ -246,6 +248,8 @@ Setup installs the OMP extension and registers **Kiro HTTP (OMP)**: profile `kir
 
 `--profile another-id` chooses a separate OMP profile; `--omp-command /absolute/path/omp` selects the executable. Existing matching OMP profiles retain unrelated environment, settings, models, and disabled state. Conflicting commands, auth paths, transports, and non-OMP profiles are rejected rather than overwritten. The old direct-native `kiro-http` profile and its history are not converted or deleted.
 
+For private device setup in Passession, enter a local account name and, for Identity Center, the company access portal URL and issuer region. Approve the device code only on the verification page; do not enter passwords or tokens in the setup dialog. A saved sign-in can still have no Kiro profiles or models. Check your organization's Kiro access in that case. If discovery failed instead, retry **Refresh models** without repeating sign-in.
+
 ### Usage for existing OMP sessions
 
 No external plugin installation or external-plugin enablement is needed on Passession 0.13.18+. Built-in source `kiro` uses an existing managed HTTP login, including when an OMP session uses ACP. Since Passession 0.13.46 it lists every signed-in account, one row per profile when an account has several, and an agent on a pinned model shows the usage of exactly that account profile:
@@ -366,6 +370,8 @@ Transient network failures include offline DNS (`ENOTFOUND`, `EAI_AGAIN`), unrea
 Native error union members map identically whether they arrive as event variants (`:event-type`) or exception frames (`:exception-type`). The `error` member is Kiro's `InternalServerException` (for example `Encountered unexpectedly high load when processing the request, please try again.`), so it is retried like other temporary service errors, including committed-text continuation.
 
 Cancellation, TLS/certificate/protocol failures, authentication/permission failures, known quota rejection, malformed frames/JSON, and incomplete tool calls are not transient retries. OAuth requests retry only proven DNS/pre-connect failures; refresh additionally retries explicit HTTP 429/503 rejection. A dropped or timed-out single-use exchange/refresh response is never replayed, including by OIDC's outer polling loop. Pending/slow-down and explicit safe device-poll rejections still follow the login protocol; interactive login/device expiry remains enforced. Generation reloads managed credentials if a long outage outlives the access token, but refuses an account/profile/issuer-region change rather than silently switching identity. **A generation request may already have been processed and charged before its response is lost; a retry or continuation can incur another cloud charge.** Retaining a conversation ID does not establish exactly-once upstream inference.
+
+For AWS OIDC device sign-in, an unset or `unlimited` attempt limit allows one retry per request for a proven DNS or pre-connect failure. This lets a persistent connection failure surface before the sign-in dialog expires; credential refresh retains its existing retry policy.
 
 **Compiled Bun CA handling (0.4.4):** every default HTTP client (login/refresh, catalog, generation, usage, and backend search) passes `NODE_EXTRA_CA_CERTS` explicitly through Bun's supported fetch `tls.ca` option. Because explicit `ca` replaces Bun's defaults, the approved bundle is combined with `node:tls`'s builtin Mozilla `rootCertificates`; certificate-chain and hostname validation remain enabled. No Bun installation, global fetch patch, hostname override, or TLS bypass is required. Node and other non-Bun runtimes keep their normal fetch behavior, including Node's startup CA loading; an injected `fetchImpl` remains authoritative.
 

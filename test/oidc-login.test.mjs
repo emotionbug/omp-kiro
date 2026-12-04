@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { kiroLoginFailure } from "../server/login.mjs";
 import { loginDevice, refreshOidc, OidcLoginError } from "../server/oidc-login.mjs";
 
 const INITIAL = Date.parse("2026-01-01T00:00:00Z");
@@ -79,7 +80,7 @@ for (const provider of ["builder-id", "identity-center"]) {
     const f = fixture();
     const enterprise = provider === "identity-center";
     const region = enterprise ? "eu-west-1" : "us-east-1";
-    const startUrl = enterprise ? "https://fixture.awsapps.com/start/" : undefined;
+    const startUrl = enterprise ? "https://fixture.awsapps.com/start/#/" : undefined;
     const credential = await loginDevice({ ...f.options, provider, region, startUrl });
     assert.deepEqual(
       f.requests.map((r) => r.url),
@@ -148,6 +149,19 @@ for (const startUrl of [
     assert.ok(f.requests.every(({ url }) => url.startsWith("https://oidc.us-gov-west-1.amazonaws.com/")));
   });
 }
+
+test("empty and home fragments are stripped only after validating the original portal boundaries", async () => {
+  for (const [url, region] of [
+    ["https://fixture.awsapps.com/start#", "eu-west-1"],
+    ["https://fixture.portal.eu-west-1.app.aws/#/", "eu-west-1"],
+  ]) {
+    const f = fixture();
+    const credential = await loginDevice({ ...f.options, provider: "identity-center", region, startUrl: url });
+    const expected = url.split("#")[0].replace(/\/$/, "");
+    assert.equal(f.requests[1].body.startUrl, expected);
+    assert.equal(credential.start_url, expected);
+  }
+});
 
 test("pending maintains interval and slow_down adds five seconds permanently", async () => {
   const f = fixture([
@@ -310,6 +324,12 @@ for (const overrides of [
   { provider: "identity-center", startUrl: "https://user:password@fixture.awsapps.com/start" },
   { provider: "identity-center", startUrl: "https://fixture.awsapps.com/start?redirect=evil" },
   { provider: "identity-center", startUrl: "https://fixture.awsapps.com/other" },
+  { provider: "identity-center", startUrl: "https://fixture.awsapps.com/start/?#/" },
+  { provider: "identity-center", startUrl: "https://fixture.awsapps.com/start/#/device" },
+  { provider: "identity-center", startUrl: "https://fixture.awsapps.com/start/#/?private" },
+  { provider: "identity-center", startUrl: "https://fixture.awsapps.com/start/#%2F" },
+  { provider: "identity-center", startUrl: "https://fixture.awsapps.com:8443/start/#/" },
+  { provider: "identity-center", startUrl: "https://fixture.portal.eu-west-1.app.aws/#/" },
   { onVerification: undefined },
   { requestTimeoutMs: 0 },
   { requestTimeoutMs: 120001 },
@@ -333,23 +353,66 @@ for (const malformed of [
 ]) {
   test("rejects malformed device parameters before instructions or polling", async () => {
     const f = fixture([registration, malformed]);
-    await assert.rejects(loginDevice(f.options), { code: "invalid_response" });
+    await assert.rejects(loginDevice(f.options), { code: "invalid_response", stage: "device" });
     assert.equal(f.instructions.length, 0);
     assert.equal(f.requests.length, 2);
   });
 }
 
-test("rejects incomplete registration and token responses", async () => {
-  for (const replies of [
-    [{ clientId: "fixture" }],
-    [{ ...registration, clientSecretExpiresAt: INITIAL / 1000 }],
-    [registration, device, { ...issued, refreshToken: undefined }],
-    [registration, device, { ...issued, expiresIn: -1 }],
-    [registration, device, new Response("not-json")],
+test("distinguishes failures at OIDC registration, device authorization and token exchange", async () => {
+  for (const [stage, replies] of [
+    ["registration", [{ clientId: "fixture" }]],
+    ["registration", [{ ...registration, clientSecretExpiresAt: INITIAL / 1000 }]],
+    ["device", [registration, Response.json({ error: "fixture-private-upstream-code" }, { status: 400 })]],
+    ["token", [registration, device, { ...issued, refreshToken: undefined }]],
+    ["token", [registration, device, { ...issued, expiresIn: -1 }]],
+    ["token", [registration, device, new Response("fixture-private-malformed-json")]],
   ]) {
     const f = fixture(replies);
-    await assert.rejects(loginDevice(f.options), { code: "invalid_response" });
+    await assert.rejects(loginDevice(f.options), error => {
+      const failure = kiroLoginFailure(error);
+      return error.stage === stage && failure.reason === `oidc_${stage}` && !failure.label.includes("fixture-private");
+    });
   }
+});
+
+test("known OIDC failures take precedence over their stages and do not expose upstream data", async () => {
+  for (const [replies, reason] of [
+    [[new Response("fixture-private", { status: 403, headers: { "x-amzn-errortype": "AccessDeniedException" } })], "access_denied"],
+    [[registration, new Response("null", { status: 400, headers: { "x-amzn-errortype": "ExpiredTokenException" } })], "expired"],
+    [[registration, new Response("fixture-private", { status: 504 })], "request_timeout"],
+    [[registration, () => { throw new TypeError("fixture-private", { cause: { code: "UNABLE_TO_VERIFY_LEAF_SIGNATURE" } }); }], "tls_error"],
+    [[registration, device, () => { throw new TypeError("fixture-private", { cause: { code: "UND_ERR_HEADERS_TIMEOUT" } }); }], "request_timeout"],
+    [[registration, device, () => { throw new TypeError("fixture-private", { cause: { code: "ECONNRESET" } }); }], "network_error"],
+    [[registration, device, new Response(new ReadableStream({ start(controller) {
+      controller.error(new TypeError("fixture-private", { cause: { code: "UND_ERR_BODY_TIMEOUT" } }));
+    } }))], "request_timeout"],
+  ]) {
+    const requestCount = replies.length;
+    const f = fixture(replies);
+    await assert.rejects(loginDevice(f.options), error => {
+      const failure = kiroLoginFailure(error);
+      return failure.reason === reason && !failure.label.includes("fixture-private");
+    });
+    assert.equal(f.requests.length, requestCount);
+  }
+});
+
+test("persistent pre-connect failure is reported before the interactive sign-in lifetime expires", async t => {
+  for (const [key, value] of Object.entries({ OMP_KIRO_HTTP_MAX_ATTEMPTS: "unlimited", OMP_KIRO_HTTP_RETRY_BASE_MS: "0" })) {
+    const previous = process.env[key];
+    process.env[key] = value;
+    t.after(() => {
+      if (previous === undefined) delete process.env[key];
+      else process.env[key] = previous;
+    });
+  }
+  function offline() {
+    throw new TypeError("fixture-private DNS failure", { cause: { code: "ENOTFOUND" } });
+  }
+  const f = fixture([offline, offline]);
+  await assert.rejects(loginDevice(f.options), { code: "network_error" });
+  assert.equal(f.requests.length, 2);
 });
 
 test("refresh rotates tokens at the credential issuer region and retains registration metadata", async () => {
