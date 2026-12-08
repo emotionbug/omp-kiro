@@ -477,6 +477,34 @@ export default async function kiroExtension(pi) {
   // A default-account snapshot cannot seed other accounts; explicitly
   // reconcile those providers with /kiro-accounts when ready to go online.
   if (catalogFile === undefined) await syncPinnedProviders();
+  const catalogCommand = process.env.PASEO_OMP_CATALOG_COMMAND;
+  if (manualDiscovery && /^paseo-catalog-[a-f0-9]{32}$/.test(catalogCommand)) {
+    pi.on("session_start", (_event, ctx) => {
+      if (ctx.mode !== "rpc" || !ctx.hasUI) return;
+      pi.registerCommand(catalogCommand, {
+        description: "Passession internal model catalog refresh",
+        async handler(args, ctx) {
+          const { requestId, provider, modelId } = JSON.parse(Buffer.from(args, "base64url").toString("utf8"));
+          if (typeof requestId !== "string") return;
+          let refreshed = false;
+          if (ctx.isIdle() && typeof modelId === "string" &&
+              (provider === POOL || /^kiro-[a-z0-9-]+-[a-z0-9]+$/.test(provider))) {
+            try {
+              // Settings can write new catalogs after this session starts. Only read the
+              // local account stores; never discover online or select a different route.
+              const catalog = await syncPinnedProviders();
+              const rows = provider === POOL ? catalog?.pooled : pinned.has(provider) && catalog?.byProvider.get(provider);
+              if (rows && rows.some(row => row.id === modelId)) {
+                const model = ctx.modelRegistry.find(provider, modelId);
+                refreshed = model?.provider === provider && model.id === modelId;
+              }
+            } catch { /* Keep the original model-not-found error. */ }
+          }
+          ctx.ui.notify("PASEO_COMMAND_RESULT " + JSON.stringify({ requestId, result: { refreshed } }), "info");
+        },
+      });
+    });
+  }
 
   const refreshManualModels = async (selectedProvider, signal, account) => {
     let catalog;
