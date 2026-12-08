@@ -14,6 +14,7 @@ import {
   readAuthSnapshot,
   readProfileCatalog,
   saveKiroAuth,
+  saveCachedKiroModels,
   saveProfileCatalog,
 } from "../server/auth.mjs";
 import {
@@ -752,4 +753,60 @@ test("manual discovery publishes live pinned and pooled rows and hydrates only c
   assert.deepEqual(signedOut.providers.get("kiro-http").models, []);
   assert.equal(signedOut.providers.has("kiro-default-default0001"), false);
   assert.equal(calls.length, 3);
+});
+
+test("a running picker can resolve a newly cached named route without querying Kiro or changing accounts", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "kiro-open-picker-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const authFile = join(root, "auth.sqlite3");
+  setEnv(t, "OMP_KIRO_TRANSPORT", "http");
+  setEnv(t, "OMP_KIRO_DISCOVERY", "manual");
+  setEnv(t, "OMP_KIRO_MODEL_CATALOG_FILE", undefined);
+  setEnv(t, "OMP_KIRO_AUTH_FILE", authFile);
+  setEnv(t, "KIRO_API_KEY", undefined);
+  const command = "paseo-catalog-" + "a".repeat(32);
+  setEnv(t, "PASEO_OMP_CATALOG_COMMAND", command);
+  const fetch = t.mock.method(globalThis, "fetch", () => { throw new Error("unexpected online discovery"); });
+  const model = { id: "gpt-shared", name: "Shared model" };
+  await saveKiroAuth(defaultLogin, { authFile });
+  await saveCachedKiroModels([model], { authFile, profileArn: DEFAULT_ARN, credential: defaultLogin });
+  const h = host();
+  const hooks = new Map();
+  const notifications = [];
+  h.pi.on = (name, handler) => hooks.set(name, handler);
+  const ctx = {
+    mode: "rpc", hasUI: true, isIdle: () => true,
+    ui: { notify: text => notifications.push(text) },
+    modelRegistry: { find: (provider, id) => {
+      const row = h.providers.get(provider)?.models.find(row => row.id === id);
+      return row && { ...row, provider };
+    } },
+  };
+  await kiroExtension(h.pi);
+  hooks.get("session_start")({}, ctx);
+  const pin = "kiro-work-team02";
+  assert.equal(h.providers.has(pin), false);
+  assert.deepEqual(h.providers.get("kiro-http").models.map(row => row.id), [model.id]);
+
+  // Simulate Settings saving a second account with the same bare model ID.
+  const workFile = kiroAccountAuthFile("work", { authFile });
+  const credential = { ...workLogin, profile_arn: TEAM_ARN };
+  await saveKiroAuth(credential, { authFile: workFile });
+  await saveCachedKiroModels([model], { authFile: workFile, profileArn: TEAM_ARN, credential });
+  const refresh = async (provider, modelId) => {
+    const args = Buffer.from(JSON.stringify({ requestId: "fixture", provider, modelId })).toString("base64url");
+    await h.commands.get(command).handler(args, ctx);
+    return notifications.pop();
+  };
+  const reply = refreshed => "PASEO_COMMAND_RESULT " + JSON.stringify({ requestId: "fixture", result: { refreshed } });
+  assert.equal(await refresh("unrelated", model.id), reply(false));
+  assert.equal(h.providers.has(pin), false);
+  assert.equal(await refresh(pin, model.id), reply(true));
+  assert.equal(await refresh(pin, "absent"), reply(false));
+  assert.deepEqual(h.providers.get(pin).models.map(({ id, name }) => ({ id, name })), [
+    { id: model.id, name: `Kiro · work · ${model.name}` },
+  ]);
+  assert.deepEqual(h.providers.get("kiro-http").models.map(row => row.id), [model.id]);
+  assert.equal(h.messages.length, 0);
+  assert.equal(fetch.mock.callCount(), 0);
 });
