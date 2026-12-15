@@ -4,6 +4,7 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fetchKiroUsage, KiroUsageError } from "../server/usage.mjs";
+import { createUsageCache, usageAvailability } from "../server/usage-cache.mjs";
 import { saveKiroAuth } from "../server/auth.mjs";
 
 const NOW = Date.parse("2026-10-25T00:00:00Z");
@@ -171,6 +172,39 @@ test("legacy purchase list works without the current metadata, with exact expiry
       resetsAt: "2027-01-01T00:00:00.125Z",
     },
   );
+});
+
+test("an empty purchase projection cannot hide legacy credits or double-count them", async () => {
+  for (const addOnMetadata of [
+    {}, { addOns: [] }, { addOns: [], addOnTotalUsage: 0, addOnTotalLimit: 0 },
+    { addOns: [], addOnTotalUsage: 2, addOnTotalLimit: 10 },
+  ]) {
+    const row = base();
+    row.addOnMetadata = addOnMetadata;
+    row.overageCredits = [{ currentUsage: 2, usageLimit: 10, expiresAt: EXPIRY }];
+    const report = await fetchKiroUsage(options(payload(row)));
+    assert.deepEqual(report.balances.filter(({ id }) => id.includes("addon")).map(({ remaining }) => remaining), [8]);
+  }
+});
+
+test("a shared cached balance expires with its earliest active credit grant, before the TTL", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "kiro-usage-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  let now = NOW;
+  const settings = { file: join(dir, "cache.json"), now: () => now };
+  const cache = createUsageCache(settings);
+  const row = base();
+  row.currentUsageWithPrecision = row.usageLimitWithPrecision;
+  row.overageCredits = [{ currentUsage: 2, usageLimit: 10, expiresAt: NOW / 1000 + 1 }];
+  const load = async () => usageAvailability(await fetchKiroUsage(options(payload(row), { now: settings.now })));
+  assert.equal((await cache.get("account", load)).remaining, 8);
+  const other = createUsageCache(settings);
+  assert.equal((await other.peek("account")).state, "available");
+  now += 1000;
+  assert.equal(await cache.peek("account"), undefined);
+  const current = await other.get("account", load);
+  assert.equal(current.state, "exhausted");
+  assert.equal(current.limit, row.usageLimitWithPrecision);
 });
 
 test("expired pools preserve historical consumption but never imply spendable quota", async () => {

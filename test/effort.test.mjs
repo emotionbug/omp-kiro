@@ -19,6 +19,7 @@ test("only advertised positive enums produce controls, in host strength order", 
     const native = schema(path, ["max", "default", "high", "minimal", "low", "none"], "high");
     assert.deepEqual(kiroThinkingConfig(native), {
       mode: "effort", efforts: ["minimal", "low", "high", "max"], defaultLevel: "high", requiresEffort: false,
+      suppressWhenOff: true,
     });
     assert.equal(kiroEffortFields(native), undefined, "native defaults are not eagerly serialized");
     assert.deepEqual(kiroEffortFields(native, { reasoning: "low" }), { [path]: { effort: "low" } });
@@ -104,6 +105,37 @@ test("explicit off never enables adaptive summaries even when they are available
   }
   native.properties.reasoning.properties.effort.enum = ["low"];
   assert.deepEqual(kiroEffortFields(native, { disableReasoning: true }), { thinking: { type: "disabled" } });
+});
+
+test("hidden summaries never force a visible display or invent an omitted enum", () => {
+  const native = schema("output_config", ["high"]);
+  const thinking = { type: { enum: ["adaptive", "disabled"], default: "adaptive" }, display: { enum: ["summarized", "omitted"] } };
+  native.properties.thinking = { properties: thinking };
+  assert.deepEqual(kiroEffortFields(native, { hideThinkingSummary: true }), {
+    thinking: { type: "adaptive", display: "omitted" },
+  });
+  thinking.display.enum = ["summarized"];
+  assert.deepEqual(kiroEffortFields(native, { reasoning: "high", hideThinkingSummary: true }), {
+    output_config: { effort: "high" }, thinking: { type: "adaptive" },
+  });
+  assert.deepEqual(kiroEffortFields(native, { hideThinkingSummary: true, disableReasoning: true }), {
+    thinking: { type: "disabled" },
+  });
+});
+
+test("only advertised output controls are sent, including when reasoning is off", () => {
+  const native = schema("reasoning", ["high", "none"]);
+  assert.equal(kiroEffortFields(native, { maxTokens: 5000 }), undefined);
+  native.properties.max_tokens = { type: "integer", minimum: 1024, maximum: 128000 };
+  for (const [maxTokens, expected] of [[64, 1024], [2048, 2048], [99999, 64000]]) {
+    assert.deepEqual(kiroEffortFields(native, { maxTokens, disableReasoning: true }), {
+      reasoning: { effort: "none" }, max_tokens: expected,
+    });
+  }
+  assert.equal(kiroEffortFields(native), undefined);
+  native.properties.max_tokens.maximum = 8192;
+  assert.deepEqual(kiroEffortFields(native, { maxTokens: 10000, modelMaxTokens: 20000 }), { max_tokens: 8192 });
+  assert.throws(() => kiroEffortFields(native, { maxTokens: 2000, modelMaxTokens: 512 }), /max_tokens range/);
 });
 
 test("malformed control metadata fails rather than inventing capability", () => {

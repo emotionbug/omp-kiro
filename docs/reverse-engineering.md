@@ -1,8 +1,19 @@
-# Kiro 2.28.0 protocol analysis
+# Kiro protocol analysis
 
 This record separates runtime observations, static reconstruction, and unverified generation behavior. Credential values, authorization headers, refresh-token values, and account/profile identifiers are excluded.
 
-## Targets
+## Linux CLI 3.10.3 and OMP 19.6.1
+
+The [stable manifest](https://prod.download.cli.kiro.dev/stable/latest/manifest.json) identified [3.10.3 for Linux x86-64](https://prod.download.cli.kiro.dev/stable/3.10.3/kirocli-x86_64-linux.zip). The ZIP matched SHA-256 `046d199839e8b3f29b354b7f28ca3c863996d386a76b6c4f48a68248350096d1`; the extracted `kiro-cli` ELF was `b5f3ebc3dc2343016535152ecf1f8a40127c0940e23b82e2f604250865146070`. Isolated `--version` reported 3.10.3 (`ev_1810c3d99642c7264d78398f7bd2c8e186e0b961dc13ec06fe211b2a8af6a143`). `acp --help` supports v2/v3 and marks `--agent` as v2-only (`ev_de782fb453101b33e0cdad57583d6ac738f7afca1717ce86ef0564e91c589f32`). The relay depends on that option.
+
+Static evidence: the ELF's Zstandard archive at byte 6244712 contains `@kiro/agent` 0.66.168. Its `dist/server/acp-server.js` SHA-256 is `3de5ada64dfe8abde5117a88b57d382538d007be069a5ffb9b801eee81b9f3e0` (selected source excerpts: `ev_027bcfc5f9dfb397c0392732350f4e71de1c2e1698430e39442b3decccaf8d0b`). These are direct source observations, not a complete semantic graph or a live generation capture.
+
+- `buildRequestCommand` and `convertToGenerateAssistantMessages` (line 5464) set `agentMode` and the conversation identity. Ordinary chat selects `vibe` (line 11122). Both Smithy request definitions (lines 2743 and 10825) bind `agentMode` to the **header** `x-amzn-kiro-agent-mode`. `agentTaskType` and `rootConversationId` belong inside `conversationState`. [OMP's transform](https://github.com/can1357/oh-my-pi/blob/0ba1ad185a1dc7a8950b5afb99832c53c71d184b/packages/ai/src/providers/kiro/transform.ts) instead includes `agentMode` in the JSON object. This adapter uses the SDK binding. The presence of both service models does not establish which endpoint every engine uses.
+- `jKt` (line 2770) builds effort/type fields from the model schema. It does not unconditionally add `display` or `max_tokens`. Those options follow the [documented model controls](https://kiro.dev/docs/models/effort/) and the selected profile's schema. OMP's off/floor policy is distinct from omitting CLI defaults.
+- `T5r` (line 5461) separates reasoning, text, tools, metering and stop details. `j5r` (line 5464) requires matching model provenance for signed or redacted replay. `processChunkStream` (line 5522) distinguishes incomplete tool input at `max_tokens`. The adapter withholds the entire buffered batch on truncation rather than executing a subset.
+- `Rmn` (`sumUsageByUnit`, line 16489) adds metering entries by unit. `Kmf` (line 18076) reads purchases from `overageCredits`. [OMP's usage projection](https://github.com/can1357/oh-my-pi/blob/0ba1ad185a1dc7a8950b5afb99832c53c71d184b/packages/ai/src/usage/kiro.ts) prefers a populated `addOnMetadata.addOns` list and otherwise uses the legacy list, not both.
+
+## Original 2.28.0 targets
 
 The launcher invokes `kiro-cli-chat` for ACP. Exact installed Linux x86-64 artifact SHA-256 values:
 

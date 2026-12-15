@@ -1,4 +1,4 @@
-import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai";
+import { AssistantMessageEventStream, toolWireSchema } from "@oh-my-pi/pi-ai";
 import { closeSession, discoverModels, runTurn } from "./server/bridge.mjs";
 import { createHttpTransport, discoverHttpModels } from "./server/http.mjs";
 import { registerKiroCommands } from "./server/commands.mjs";
@@ -65,6 +65,14 @@ function streamKiro(model, context, options = {}, transport, route) {
     try {
       options.signal?.throwIfAborted();
       if (!route) throw unavailableAccount();
+      // ArkType parameters are callable; JSON.stringify alone drops the schema.
+      // Use the same wire projection for native HTTP tools and the ACP relay.
+      const turnContext = context.tools?.length ? {
+        ...context,
+        tools: context.tools.map((tool) => ({
+          name: tool.name, description: tool.description, parameters: toolWireSchema(tool),
+        })),
+      } : context;
       const excluded = new Set();
       let refusal;
       let outcome;
@@ -79,26 +87,30 @@ function streamKiro(model, context, options = {}, transport, route) {
           if (refusal && error instanceof KiroPoolError) throw refusal;
           throw error;
         }
-        const modelRequestFieldsSchema = lease.modelRequestFieldsSchema;
-        const thinkingConfig = transport === "http" ? kiroThinkingConfig(modelRequestFieldsSchema) : undefined;
-        // Custom streamSimple providers bypass OMP's mandatory-reasoning clamp.
-        // Auto/off must use the native floor when this model cannot disable reasoning.
-        const useMinimumEffort = thinkingConfig?.requiresEffort &&
-          (options.reasoning === undefined || options.disableReasoning || options.forceReasoningOff);
+        // The pool's advertised row can belong to a different profile.
+        const modelRequestFieldsSchema = lease.nativeModel?.additionalModelRequestFieldsSchema;
+        const thinkingConfig = kiroThinkingConfig(modelRequestFieldsSchema);
+        // Custom APIs bypass OMP's built-in off/floor normalization.
+        const off = options.forceReasoningOff || options.disableReasoning ||
+          (thinkingConfig !== undefined && options.reasoning === undefined);
+        const useMinimumEffort = off && thinkingConfig?.requiresEffort;
         try {
           outcome = await lease.runTurn({
             model: model.id,
-            context,
+            context: turnContext,
             cwd: options.cwd ?? process.cwd(),
             signal: options.signal,
             sessionId: options.sessionId,
             ...(transport === "http" ? {
-              contextWindow: model.contextWindow,
+              contextWindow: lease.nativeModel.contextWindow ?? model.contextWindow,
+              modelMaxTokens: lease.nativeModel.maxTokens ?? model.maxTokens,
+              maxTokens: options.maxTokens,
+              hideThinkingSummary: options.hideThinkingSummary,
+              acceptEmptyResponse: options.acceptEmptyResponse,
               continuePartial: true,
               modelRequestFieldsSchema,
               reasoning: useMinimumEffort ? thinkingConfig.efforts[0] : options.reasoning,
-              disableReasoning: !useMinimumEffort && model.reasoning ? options.disableReasoning : undefined,
-              forceReasoningOff: useMinimumEffort ? undefined : options.forceReasoningOff,
+              disableReasoning: off && !useMinimumEffort,
               // The transport owns each block and has already applied text and
               // signature updates; signatures and opaque data never become deltas.
               onReasoning({ type, block, delta }) {
@@ -159,6 +171,8 @@ function streamKiro(model, context, options = {}, transport, route) {
         stream.push({ type: "toolcall_end", contentIndex, toolCall, partial: message });
       }
       if (outcome.usage) message.usage = outcome.usage;
+      else if (transport === "http") message.usage.tokensMissing = true;
+      if (outcome.responseId) message.responseId = outcome.responseId;
       if (outcome.upstreamModel) message.upstreamModel = outcome.upstreamModel;
       if (outcome.stopDetails) message.stopDetails = outcome.stopDetails;
       message.stopReason = toolCalls.length ? "toolUse" : (outcome.stopReason ?? "stop");
@@ -171,6 +185,7 @@ function streamKiro(model, context, options = {}, transport, route) {
         error?.metered;
       if (transport === "http") {
         if (error?.stopDetails) message.stopDetails = error.stopDetails;
+        if (error?.responseId) message.responseId = error.responseId;
         if (error?.usage) {
           const { usage } = error;
           // Failed-attempt input counts can independently trigger host
@@ -180,7 +195,7 @@ function streamKiro(model, context, options = {}, transport, route) {
             Math.max(usage.contextTokens ?? 0, input) > model.contextWindow
             ? { ...usage, input: 0, cacheRead: 0, cacheWrite: 0, contextTokens: undefined }
             : usage;
-        }
+        } else if (published || billedFailure) message.usage.tokensMissing = true;
         if (error?.upstreamModel) message.upstreamModel = error.upstreamModel;
         // Both OMP 18.22.1 and upstream classify "prompt is too long" as
         // context overflow, but an HTTP 429 status vetoes that text evidence.
@@ -242,11 +257,11 @@ function accountEntry(target, seed, manualDiscovery) {
   const catalog = manualDiscovery
     ? async (signal) => await cachedKiroRouteModels(target, { signal }) ?? []
     : async (signal) => models ?? refresh(signal);
-  const schemaFor = async (id, signal) => {
+  const modelFor = async (id, signal) => {
     const row = (await catalog(signal)).find((model) => model.id === id);
     if (!row)
       throw new Error(`This model is unavailable for Kiro ${target.label}. List its models with /kiro-models; no replacement model was selected.`);
-    return row.additionalModelRequestFieldsSchema;
+    return row;
   };
   const runPinned = createHttpTransport({ authProvider, provider: target.provider });
   return {
@@ -254,13 +269,13 @@ function accountEntry(target, seed, manualDiscovery) {
     authProvider,
     catalog,
     refresh,
-    schemaFor,
+    modelFor,
     discover: async () => providerModels(await load(), "http", target.label),
     // Pool turns keep kiro-http history and tag replayable reasoning with this profile.
     runPooled: createHttpTransport({ authProvider, provider: POOL, route: target.provider }),
     route: {
       acquire: async ({ modelId, signal }) => ({
-        modelRequestFieldsSchema: await schemaFor(modelId, signal),
+        nativeModel: await modelFor(modelId, signal),
         runTurn: runPinned,
       }),
     },
@@ -341,7 +356,7 @@ export default async function kiroExtension(pi) {
       const entry = await pool.select({ modelId, sessionId, preferred: lastPooledRoute(context), excluded, signal });
       return {
         id: entry.target.provider,
-        modelRequestFieldsSchema: await entry.schemaFor(modelId, signal),
+        nativeModel: await entry.modelFor(modelId, signal),
         runTurn: entry.runPooled,
         refused: (error) => pool.refused(entry, error, sessionId),
       };

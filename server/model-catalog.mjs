@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { open } from "node:fs/promises";
 import { isAbsolute } from "node:path";
-import { kiroThinkingConfig } from "./effort.mjs";
+import { kiroOutputLimit, kiroThinkingConfig } from "./effort.mjs";
 
 const MAX_CATALOG_BYTES = 4 * 1024 * 1024;
 const REFRESH = "Refresh the account model catalog with models.cmd, then start again.";
@@ -102,6 +102,7 @@ export function validateKiroModelRows(models) {
     ) throw invalid("contains invalid or duplicate model metadata");
     try {
       kiroThinkingConfig(model.additionalModelRequestFieldsSchema);
+      kiroOutputLimit(model.additionalModelRequestFieldsSchema, model.maxTokens);
     } catch {
       throw invalid("contains malformed model request fields schema metadata");
     }

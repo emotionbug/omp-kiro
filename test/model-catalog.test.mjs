@@ -9,12 +9,13 @@ import { readAuthSnapshot, saveKiroAuth } from "../server/auth.mjs";
 import { kiroCatalogAccountId, readKiroModelCatalog } from "../server/model-catalog.mjs";
 import { crc32 } from "../server/eventstream.mjs";
 
-// Replace only the host event-stream container. Catalog loading, HTTP request
+// Supply the host event stream and schema projection. Catalog loading, HTTP request
 // construction, auth, and response decoding run through the real extension.
 register(`data:text/javascript,${encodeURIComponent(`
   export async function resolve(specifier, context, nextResolve) {
     if (specifier === "@oh-my-pi/pi-ai") return {
       url: "data:text/javascript," + encodeURIComponent(\`
+        export function toolWireSchema({ parameters }) { return parameters.toJsonSchema?.() ?? parameters; }
         export class AssistantMessageEventStream {
           events = [];
           completion = Promise.withResolvers();
@@ -157,6 +158,9 @@ test("empty stays empty; malformed, secret-bearing, oversized, and missing catal
     JSON.stringify({ ...f.snapshot, models: [{ id: "one", name: " " }] }),
     JSON.stringify({ ...f.snapshot, models: [{ id: "one", name: "One", contextWindow: 0 }] }),
     JSON.stringify({ ...f.snapshot, models: [{ id: "one", name: "One", maxTokens: 1.5 }] }),
+    JSON.stringify({ ...f.snapshot, models: [{ ...models[0], additionalModelRequestFieldsSchema: {
+      properties: { max_tokens: { minimum: 20000, maximum: 64000 } },
+    } }] }),
     JSON.stringify({ ...f.snapshot, models: [models[0], models[0]] }),
     JSON.stringify({ ...f.snapshot, models: [{ ...models[0], token: "secret" }] }),
     " ".repeat(4 * 1024 * 1024 + 1),
@@ -473,7 +477,7 @@ test("OMP Auto/off uses the native minimum for mandatory reasoning, not the mode
   }
 });
 
-test("OMP Auto/off preserves advertised native off controls and omitted defaults", async (t) => {
+test("OMP off uses the selected profile's native control even for omitted effort or a stale host model", async (t) => {
   const f = await fixture(t, { ...auth, expires_at: "2999-01-01T00:00:00Z" });
   setEnv(t, "OMP_KIRO_TRANSPORT", "http");
   setEnv(t, "OMP_KIRO_AUTH_FILE", f.authFile);
@@ -507,8 +511,58 @@ test("OMP Auto/off preserves advertised native off controls and omitted defaults
       assert.equal(result.type, "done");
       assert.deepEqual(result.message.content, [{ type: "text", text: "Kiro answer" }]);
     }
-    assert.deepEqual(requests.slice(start), [off, off, undefined]);
+    const stale = await config.streamSimple({ ...cachedModel, reasoning: false }, turnContext, {
+      reasoning: "high", disableReasoning: true,
+    }).result();
+    assert.equal(stale.type, "done");
+    assert.deepEqual(requests.slice(start), [off, off, off, off]);
   }
+});
+
+test("the selected Kiro profile bounds output, controls display and receives OMP wire tool schemas", async (t) => {
+  const f = await fixture(t, { ...auth, expires_at: "2999-01-01T00:00:00Z" });
+  setEnv(t, "OMP_KIRO_TRANSPORT", "http");
+  setEnv(t, "OMP_KIRO_AUTH_FILE", f.authFile);
+  setEnv(t, "OMP_KIRO_MODEL_CATALOG_FILE", f.file);
+  const schema = { properties: {
+    ...reasoningSchema.properties,
+    thinking: { properties: { type: { enum: ["adaptive", "disabled"] }, display: { enum: ["summarized", "omitted"] } } },
+    max_tokens: { type: "integer", minimum: 1024, maximum: 8192 },
+  } };
+  await writeFile(f.file, JSON.stringify({ ...f.snapshot, models: [
+    { id: "cached", name: "Cached", maxTokens: 4096, contextWindow: 20000, additionalModelRequestFieldsSchema: schema },
+    { id: "other", name: "Other", maxTokens: 99000, additionalModelRequestFieldsSchema: schema },
+  ] }));
+  const requests = [];
+  t.mock.method(globalThis, "fetch", async (_url, init) => {
+    requests.push(JSON.parse(init.body));
+    return new Response(Buffer.concat([answer("Done"), frame("contextUsageEvent", { contextUsagePercentage: 10 })]), {
+      headers: { "x-amzn-requestid": "request-1" },
+    });
+  });
+  const h = registrationHost();
+  await kiroExtension(h.pi);
+  const { config } = h.providers[0];
+  assert.deepEqual(config.models.map(({ maxTokens }) => maxTokens), [4096, 8192]);
+  assert.equal(config.models[0].thinking.mode, "anthropic-adaptive");
+  assert.equal(config.models[0].thinking.supportsDisplay, true);
+  const parameters = Object.assign(() => assert.fail("should not execute the schema"), {
+    toJsonSchema: () => readTool.parameters,
+  });
+  const context = { ...turnContext, tools: [{ ...readTool, parameters }] };
+  const result = await config.streamSimple({ ...cachedModel, contextWindow: 50000, maxTokens: 9000 }, context, {
+    reasoning: "high", maxTokens: 7000, hideThinkingSummary: true,
+  }).result();
+  assert.equal(result.type, "done");
+  assert.equal(result.message.responseId, "request-1");
+  assert.equal(result.message.usage.contextTokens, 2000);
+  assert.equal(result.message.usage.tokensMissing, true);
+  assert.deepEqual(requests[0].additionalModelRequestFields, {
+    output_config: { effort: "high" }, thinking: { type: "adaptive", display: "omitted" }, max_tokens: 4096,
+  });
+  const { tools } = requests[0].conversationState.currentMessage.userInputMessage.userInputMessageContext;
+  assert.deepEqual(tools[0].toolSpecification.inputSchema.json, readTool.parameters);
+  assert.equal(context.tools[0].parameters, parameters);
 });
 
 test("profile listing bypasses an old snapshot; kiro-http then pools every listed profile with its own schema", async (t) => {
@@ -837,6 +891,22 @@ test("a retried attempt opens new reasoning blocks and never signs earlier outpu
   } });
 });
 
+test("a truncated parallel tool batch never reaches the OMP dispatcher", async (t) => {
+  const p = await reasoningProvider(t, [new Response(Buffer.concat([
+    answer("Partial"),
+    frame("toolUseEvent", { toolUseId: "complete", name: "read", input: "{}", stop: true }),
+    frame("toolUseEvent", { toolUseId: "partial", name: "read", input: "{\"path\":" }),
+    frame("metadataEvent", { stopReason: "MAX_TOKENS" }),
+  ]))]);
+  const stream = p.stream({ ...turnContext, tools: [readTool] });
+  const result = await stream.result();
+  assert.equal(result.type, "done");
+  assert.equal(result.message.stopReason, "length");
+  assert.deepEqual(result.message.content, [{ type: "text", text: "Partial" }]);
+  assert.equal(result.message.usage.tokensMissing, true);
+  assert.ok(!stream.events.some(({ type }) => type.startsWith("toolcall")));
+});
+
 test("native refusal reaches OMP as a structured error without releasing a buffered tool", async (t) => {
   const p = await reasoningProvider(t, [new Response(Buffer.concat([
     reasoningEvent({ text: "Review", signature: "not-replayable" }),
@@ -957,7 +1027,7 @@ test("metered continuation failure keeps credits without handing OMP usage-backe
   assert.deepEqual(result.error.content, [{ type: "text", text: "committed text" }]);
   assert.equal(result.error.usage.input + result.error.usage.cacheRead + result.error.usage.cacheWrite, 0);
   assert.equal(result.error.usage.output, 5);
-  assert.deepEqual(result.error.usage.credits, { cost: 0.25 });
+  assert.deepEqual(result.error.usage.credits, { cost: 0.75 });
   assert.equal(p.requests.length, 2);
 });
 

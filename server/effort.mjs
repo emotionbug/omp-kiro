@@ -57,7 +57,8 @@ function controls(schema) {
     none: nativeValues.includes("none"),
     disabled,
     canDisable: nativeValues.includes("none") || disabled,
-    canSummarize: thinkingTypes.includes("adaptive") && thinkingDisplays.includes("summarized"),
+    adaptive: thinkingTypes.includes("adaptive"),
+    displays: thinkingDisplays,
     defaultAdaptive: thinkingType?.default === "adaptive" ||
       (thinkingTypes.length === 1 && thinkingTypes[0] === "adaptive" && !nativeValues.includes("none")),
   };
@@ -68,26 +69,53 @@ export function kiroThinkingConfig(schema) {
   const control = controls(schema);
   if (!control.efforts.length) return undefined;
   return {
-    mode: "effort",
+    mode: control.adaptive && control.path === "output_config" ? "anthropic-adaptive" : "effort",
     efforts: control.efforts,
     ...(control.efforts.includes(control.defaultLevel) ? { defaultLevel: control.defaultLevel } : {}),
+    ...(control.adaptive && control.displays.includes("summarized") && control.displays.includes("omitted")
+      ? { supportsDisplay: true } : {}),
+    ...(control.canDisable ? { suppressWhenOff: true } : {}),
     requiresEffort: !control.canDisable,
   };
 }
 
-/** Preserve native defaults/off; request summaries only for advertised adaptive thinking. */
-export function kiroEffortFields(schema, { reasoning, disableReasoning, forceReasoningOff } = {}) {
+// Kiro caps configurable output at 64k, even on models with a larger native window.
+export function kiroOutputLimit(schema, modelLimit) {
+  const field = schema && property(schema, "max_tokens");
+  if (!field) return modelLimit;
+  const { minimum = 1, maximum = 64000 } = field;
+  if ((field.type !== undefined && field.type !== "integer" && field.type !== "number") ||
+      !Number.isSafeInteger(minimum) || minimum < 1 || !Number.isSafeInteger(maximum) ||
+      minimum > Math.min(maximum, modelLimit ?? Infinity, 64000))
+    throw new TypeError("Invalid Kiro max_tokens range.");
+  return Math.min(maximum, modelLimit ?? Infinity, 64000);
+}
+
+/** Direct callers can leave the model's defaults intact, independently of the output limit. */
+export function kiroEffortFields(schema, {
+  reasoning, disableReasoning, forceReasoningOff, hideThinkingSummary, maxTokens, modelMaxTokens,
+} = {}) {
   const control = controls(schema);
+  const fields = {};
   if (disableReasoning || forceReasoningOff) {
-    if (control.none) return { [control.path]: { effort: "none" } };
-    if (control.disabled) return { thinking: { type: "disabled" } };
-    if (control.efforts.length) throw new RangeError("Kiro model does not advertise a reasoning off control.");
-    return undefined;
+    if (control.none) fields[control.path] = { effort: "none" };
+    else if (control.disabled) fields.thinking = { type: "disabled" };
+    else if (control.efforts.length) throw new RangeError("Kiro model does not advertise a reasoning off control.");
+  } else {
+    if (reasoning !== undefined) {
+      if (!control.efforts.includes(reasoning))
+        throw new RangeError(`Kiro model does not advertise requested effort: ${String(reasoning)}`);
+      fields[control.path] = { effort: reasoning };
+    }
+    if (control.adaptive && (reasoning !== undefined || control.defaultAdaptive)) {
+      const display = hideThinkingSummary ? "omitted" : "summarized";
+      if (control.displays.includes(display)) fields.thinking = { type: "adaptive", display };
+      else if (control.disabled && reasoning !== undefined) fields.thinking = { type: "adaptive" };
+    }
   }
-  if (reasoning !== undefined && !control.efforts.includes(reasoning))
-    throw new RangeError(`Kiro model does not advertise requested effort: ${String(reasoning)}`);
-  const fields = reasoning === undefined ? {} : { [control.path]: { effort: reasoning } };
-  if (control.canSummarize && (reasoning !== undefined || control.defaultAdaptive))
-    fields.thinking = { type: "adaptive", display: "summarized" };
+  if (Number.isFinite(maxTokens) && maxTokens > 0 && schema?.properties?.max_tokens !== undefined) {
+    const limit = kiroOutputLimit(schema, modelMaxTokens);
+    fields.max_tokens = Math.max(schema.properties.max_tokens.minimum ?? 1, Math.min(Math.floor(maxTokens), limit));
+  }
   return Object.keys(fields).length ? fields : undefined;
 }

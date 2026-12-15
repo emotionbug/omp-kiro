@@ -223,9 +223,9 @@ Since 0.8.0, `kiro-http/<model>` uses every signed-in account profile that `omp-
 
 Remaining credits come from `GetUsageLimits`. Unexpired monthly, trial, bonus and add-on credits count; on-demand (overage) usage does not, so the pool never picks a profile just because on-demand billing is enabled. A profile whose usage is unknown (for example after a failed usage request) is picked only when no profile is known to have credits. When a single profile offers the model, no usage request is sent.
 
-Usage is cached for 5 minutes per profile in `usage-cache.json` beside the default auth store (mode `0600`, no credentials), shared by every OMP process that uses that store. A session keeps its profile without asking again; usage is requested only when a session needs a profile and the cached value is older than 5 minutes, as one attempt with a 15-second limit.
+Usage is cached for up to 5 minutes per profile in `usage-cache.json` beside the default auth store (mode `0600`, no credentials), shared by OMP processes using that store. A balance expires sooner if a credit grant expires or resets. A session keeps its profile without asking again; when a profile selection needs fresh usage, it makes one attempt with a 15-second limit.
 
-If Kiro refuses a turn before any output for credits or request limits (HTTP 402, quota errors, `MONTHLY_REQUEST_COUNT`/`DAILY_REQUEST_COUNT`) or sign-in (HTTP 401/403, an unusable login), the cache records that profile and the same turn goes to another eligible profile. Once output has streamed or the response was metered, the turn is never moved. When no other profile can take it, OMP receives Kiro's own refusal. A new `login` or `auth import-cli` clears that account's cached entries.
+If Kiro refuses a turn before any output for credits or request limits (HTTP 402, quota errors, hourly/daily/weekly/monthly request counts) or sign-in (HTTP 401/403, an unusable login), the cache records that profile and the same turn goes to another eligible profile. Once output has streamed or the response was metered, the turn is never moved. When no other profile can take it, OMP receives Kiro's own refusal. A new `login` or `auth import-cli` clears that account's cached entries.
 
 On `kiro-http` (or a non-Kiro model), `/kiro-status` lists every account and this session's profile, `/kiro-models` lists the union of every profile's models, and `/kiro-usage` shows each profile's cached remaining credits. To use one account explicitly, including one with exhausted credits but enabled on-demand usage, pick its pinned provider.
 
@@ -336,7 +336,9 @@ HTTP models advertise image input when the service's `supportedInputTypes` conta
 
 Each tool result is limited to 800,000 UTF-8 bytes with an omission marker. A conversation budget of 850,000 bytes per 200,000 context tokens counts serialized history and current content; when it is exceeded, tool results are cut to 25,000 bytes, oldest historical results first, then current ones. If this cannot fit, the provider reports context overflow without sending the oversized request. Kiro's token-context rejections trigger compaction rather than transport retries, even when returned with HTTP 429. HTTP 413 without token-overflow evidence is a payload rejection; reduce attachment or request bytes instead.
 
-**Reasoning display:** HTTP `reasoningContentEvent.text` streams through OMP's thinking blocks, separately from the answer. When the model schema advertises both adaptive thinking and summarized display, an explicit positive effort requests `thinking: {type: "adaptive", display: "summarized"}`. Auto does so when adaptive thinking is the declared default/only mode; optional thinking without an advertised default is not forcibly enabled. Mandatory-effort models still use their native minimum for OMP Auto/off. A supported explicit native off takes precedence. This consumes the existing generation stream; there is no separate reasoning-generation request.
+**Reasoning display:** HTTP `reasoningContentEvent.text` streams through OMP's thinking blocks, separately from the answer. With adaptive thinking, the adapter requests `thinking.display: "summarized"` when advertised. OMP's `hideThinkingSummary` requests `"omitted"` when supported and never requests a visible summary. It does not disable reasoning. An omitted OMP effort uses the model's native Off control or its lowest mandatory effort; direct transport callers can omit effort to keep native defaults.
+
+**Output limit:** When the selected profile advertises `max_tokens`, an explicit positive `maxTokens` is bounded by the schema's minimum, its maximum, the model's output limit and Kiro's 64,000-token ceiling. This includes reasoning tokens. No limit is sent for models that do not advertise the field.
 
 Signatures are stored as thinking metadata, never displayed. Opaque redacted content is stored as `redactedThinking`, without decoding it or inventing a “Reasoning hidden” message. Ordinary answer tags such as `<thinking>` remain answer text. Whether a readable block is available depends on the model/service; effort alone does not guarantee one.
 
@@ -346,11 +348,11 @@ Other native response handling:
 
 | Event | Handling |
 | --- | --- |
-| `metadataEvent` | Merge reported token fields; map native `MAX_TOKENS` and `MODEL_CONTEXT_WINDOW_EXCEEDED` to length termination. `CONTENT_FILTERED` becomes a structured refusal error and cannot release buffered tools. |
-| `meteringEvent` | Map an explicit `credit`/`credits` unit to `usage.credits.cost`, not dollar cost or token counts. Other units remain unmapped. |
-| Native error variants / exception frames | Surface errors; daily/monthly request-count limits are terminal. Native `retryAfterMilliseconds` and `x-amzn-kiro-ratelimit-retry-after` are milliseconds; the longer native/HTTP retry delay wins. |
+| `initial-response` / `metadataEvent` | Merge reported token fields and request IDs. `MAX_TOKENS` and `MODEL_CONTEXT_WINDOW_EXCEEDED` end partial answers as `length`. Truncation, `CONTENT_FILTERED` and explicit refusals never release buffered tools. |
+| `meteringEvent` | Sum `credit`/`credits` across frames and committed-text continuations in `usage.credits.cost`. Other units remain unmapped. |
+| Native error variants / exception frames | Periodic request-count and overage limits are not transient throttles. Native `retryAfterMilliseconds` and `x-amzn-kiro-ratelimit-retry-after` are milliseconds; the longer native/HTTP retry delay wins. |
 | `toolResultEvent` | Reject server-side tool results rather than impersonating actual OMP-executed results. |
-| `contextUsageEvent` | Map the reported occupancy percentage against the model's context window as `usage.contextTokens`. Billed input/output/cache token counts still come only from `metadataEvent`. |
+| `contextUsageEvent` | Map the reported occupancy percentage against the selected profile's context window as `usage.contextTokens`, independently of token counts. |
 | Code references and document citations | Not injected into answer text. |
 
 `PAUSE_TURN`, model-handoff compaction requests, unknown stop reasons, and `TOOL_USE` without actual calls fail explicitly rather than claiming completion. Automatic paused-turn resumption/model handoff is not implemented.
@@ -377,7 +379,7 @@ For AWS OIDC device sign-in, an unset or `unlimited` attempt limit allows one re
 
 The Bun bundle must be a readable regular UTF-8 PEM file containing only certificates and whitespace, between 1 byte and 4 MiB. Empty, oversized, unreadable, or malformed bundles fail closed before a network request; diagnostics never include the configured path or PEM contents. Parsing is shared and cached for the current immutable bundle path, including failures. Publish a new hash-named path and restart the host when approved roots change; do not overwrite a cached bundle. Waiting for CA loading honors caller cancellation and cannot start a request after cancellation.
 
-**Clean EOF limitation:** an abrupt stream exception or partial frame is detected, but a clean EOF exactly between valid frames has no authenticated end-of-response marker in this reconstruction. If at least one event arrived and all buffered tools are complete, it can be accepted as completion even when text was cut short. No transparent retry or complete-answer guarantee is claimed for that case.
+**Clean EOF limitation:** A stream without final text or tools is an error unless the caller explicitly allows an empty response and Kiro signals a normal stop. A clean EOF between valid frames after visible text or complete tools can still look like completion even when text was cut short.
 
 **Manual discovery for offline startup:** set `OMP_KIRO_DISCOVERY=manual` for the HTTP extension. OMP can start without making any Kiro request, including when it restores a session, lists cached models, or probes its registry. Startup loads only the real model metadata already saved for the current login and its profiles. With no such metadata, run `/kiro-login` or explicitly run `/kiro-models`; they discover models and update OMP's catalog immediately. A fresh OMP process using the same auth store can then select or resume those models without fetching its catalog at startup.
 
@@ -407,7 +409,7 @@ The target machine still needs approved Kiro service/proxy/gateway access and an
 
 - **Attachments:** ACP remains text-only. HTTP handles current-turn images as described above. Thinking blocks are not forwarded as conversation text.
 - **Reasoning output:** HTTP displays native readable reasoning and preserves eligible signed/opaque history as described above. ACP reasoning forwarding remains unchanged. Live generation entitlement and readable-summary availability are not guaranteed by catalog access.
-- **Usage:** unreported token/cost fields remain numeric defaults, not a claim of free usage. HTTP forwards token counts only when upstream reports them.
+- **Usage:** HTTP keeps a reported token total, otherwise sums the reported input, output and cache buckets. Without token counts, OMP receives `usage.tokensMissing` rather than a claim of free usage. Context occupancy and credits remain separate.
 - **Planning limits:** ACP supplies no numeric limits, so it uses conservative 128,000-token context and 16,000-token output metadata. HTTP uses the live advertised limits, with conservative defaults for missing fields.
 - **Trust:** these are unsandboxed host plugins. ACP launches Kiro; HTTP uses the separate managed credential store. The selected host owns tool permission decisions.
 

@@ -73,6 +73,7 @@ export function kiroCliServiceHeaders(operation, token, { attempt = 1, maxAttemp
     ...userAgents(api, features),
     ...OPTOUT,
     ...(operation === "GenerateAssistantResponse" ? {
+      "x-amzn-kiro-agent-mode": "vibe",
       "x-amzn-kiro-attempt": `${attempt};max=${maxAttempts}`,
       "x-amzn-kiro-fallback": "0;max=0",
     } : {}),

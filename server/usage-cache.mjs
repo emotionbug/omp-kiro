@@ -18,12 +18,19 @@ export function kiroUsageCacheFile(authFile = authFilePath()) {
 
 /** Only unexpired, non-overage credit pools count; on-demand usage is never assumed. */
 export function usageAvailability(report) {
-  const pools = (report?.balances ?? []).filter((balance) =>
-    balance.unit === "credits" && Number.isFinite(balance.remaining));
-  if (!pools.length) return { state: "unknown" };
-  const remaining = pools.reduce((sum, balance) => sum + balance.remaining, 0);
-  const limit = pools.reduce((sum, balance) => sum + (Number.isFinite(balance.limit) ? balance.limit : 0), 0);
-  return { state: remaining > 0 ? "available" : "exhausted", remaining, limit };
+  // Expired grants remain in balances for display, but have no active window.
+  const active = new Set(report?.windows?.map(({ id }) => id));
+  let remaining = 0;
+  let limit = 0;
+  let validUntil = Infinity;
+  for (const balance of report?.balances ?? []) {
+    if (balance.unit !== "credits" || !active.has(balance.id)) continue;
+    remaining += balance.remaining;
+    limit += balance.limit;
+    validUntil = Math.min(validUntil, Date.parse(balance.resetsAt));
+  }
+  if (!Number.isFinite(validUntil)) return { state: "unknown" };
+  return { state: remaining > 0 ? "available" : "exhausted", remaining, limit, validUntil };
 }
 
 /** One bounded, non-retried GetUsageLimits request for a target's auth. */
@@ -46,7 +53,11 @@ export function createUsageCache({ file = kiroUsageCacheFile(), ttlMs = USAGE_CA
   const pending = new Map();
   // In-process writes run one at a time so concurrent checks never drop each other.
   let writing = Promise.resolve();
-  const fresh = (entry) => validEntry(entry) && entry.checkedAt <= now() && now() - entry.checkedAt < ttlMs;
+  const fresh = (entry) => {
+    const time = now();
+    return validEntry(entry) && entry.checkedAt <= time && time - entry.checkedAt < ttlMs &&
+      (entry.validUntil === undefined || time < entry.validUntil);
+  };
 
   async function readEntries() {
     try {

@@ -1,6 +1,6 @@
 import { DEFAULT_ACCOUNT, kiroAccountTargets, listKiroAccounts, pinnedKiroTargets } from "./accounts.mjs";
 import { authFilePath, pinnedKiroAuth, readCachedKiroModels, saveCachedKiroModels } from "./auth.mjs";
-import { kiroThinkingConfig } from "./effort.mjs";
+import { kiroOutputLimit, kiroThinkingConfig } from "./effort.mjs";
 import { discoverHttpModels } from "./http.mjs";
 import { listKiroProfiles } from "./profiles.mjs";
 
@@ -45,7 +45,7 @@ export function providerModels(models, transport, label) {
       cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
       // ACP omits numeric limits; HTTP uses advertised limits when supplied.
       contextWindow: contextWindow ?? 128000,
-      maxTokens: maxTokens ?? 16000,
+      maxTokens: kiroOutputLimit(additionalModelRequestFieldsSchema, maxTokens) ?? 16000,
     };
   });
 }

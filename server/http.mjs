@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { loadKiroAuth, refreshExpiredKiroAuth } from "./auth.mjs";
 import { decodeEventStream } from "./eventstream.mjs";
-import { kiroEffortFields, kiroThinkingConfig } from "./effort.mjs";
+import { kiroEffortFields, kiroOutputLimit, kiroThinkingConfig } from "./effort.mjs";
 import {
   abortableRequest, defaultFetch, fetchWithRetry, isPermanentServiceError, isTransientNetworkError, isTransientStatus,
   requestScope, retryAfterMs, retryOperation, retryPolicy,
@@ -241,12 +241,9 @@ function pairToolResults(messages) {
   return output;
 }
 
-function prepareHttpRequest({
-  model, context, contextWindow, cwd, sessionId, provider = "kiro-http", route, modelRequestFieldsSchema, reasoning, disableReasoning, forceReasoningOff,
-}) {
-  const additionalModelRequestFields = kiroEffortFields(modelRequestFieldsSchema, {
-    reasoning, disableReasoning, forceReasoningOff,
-  });
+function prepareHttpRequest(options) {
+  const { model, context, contextWindow, cwd, sessionId, provider = "kiro-http", route, modelRequestFieldsSchema } = options;
+  const additionalModelRequestFields = kiroEffortFields(modelRequestFieldsSchema, options);
   const messages = [];
   const transcript = pairToolResults(context.messages);
   const historicalResults = [];
@@ -377,10 +374,13 @@ function prepareHttpRequest({
       },
     ];
   }
+  const id = conversationId(sessionId);
   const body = {
     ...(additionalModelRequestFields === undefined ? {} : { additionalModelRequestFields }),
     conversationState: {
-      conversationId: conversationId(sessionId),
+      conversationId: id,
+      rootConversationId: id,
+      agentTaskType: "vibe",
       chatTriggerType: "MANUAL",
       history: messages,
       currentMessage,
@@ -403,10 +403,15 @@ function safeMessage(value, auth) {
   return message.slice(0, 2000);
 }
 
-function emptyUsage() {
-  // Unreported fields remain OMP's zero/default values, never estimated counts.
+function finalUsage(tokens, contextTokens, credits) {
+  if (!tokens && contextTokens === undefined && credits === undefined) return undefined;
+  const { input = 0, output = 0, cacheRead = 0, cacheWrite = 0, totalTokens } = tokens ?? {};
   return {
-    input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
+    input, output, cacheRead, cacheWrite,
+    totalTokens: totalTokens ?? input + output + cacheRead + cacheWrite,
+    ...(!tokens ? { tokensMissing: true } : {}),
+    ...(contextTokens !== undefined ? { contextTokens } : {}),
+    ...(credits !== undefined ? { credits: { cost: credits } } : {}),
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
   };
 }
@@ -421,7 +426,18 @@ function reportedUsage(tokens, previous) {
     totalTokens: tokens.totalTokens,
   };
   const reported = Object.entries(fields).filter(([, value]) => Number.isFinite(value) && value >= 0);
-  return reported.length ? { ...(previous ?? emptyUsage()), ...Object.fromEntries(reported) } : previous;
+  return reported.length ? { ...previous, ...Object.fromEntries(reported) } : previous;
+}
+
+function refusalError(refusal, auth) {
+  const stopDetails = {
+    type: "refusal",
+    ...(typeof refusal?.category === "string" ? { category: safeMessage(refusal.category, auth) } : {}),
+    ...(typeof refusal?.explanation === "string" ? { explanation: safeMessage(refusal.explanation, auth) } : {}),
+  };
+  return new KiroHttpError(`Kiro refused the response${stopDetails.explanation ? `: ${stopDetails.explanation}` : "."}`, {
+    code: "ContentFiltered", stopDetails,
+  });
 }
 
 function reportedStop(data, auth) {
@@ -438,17 +454,8 @@ function reportedStop(data, auth) {
     case "tool_use":
       return "toolUse";
     case "content_filtered":
-    case "refusal": {
-      const refusal = data.stopDetails?.refusal;
-      const stopDetails = {
-        type: "refusal",
-        ...(typeof refusal?.category === "string" ? { category: safeMessage(refusal.category, auth) } : {}),
-        ...(typeof refusal?.explanation === "string" ? { explanation: safeMessage(refusal.explanation, auth) } : {}),
-      };
-      throw new KiroHttpError(`Kiro refused the response${stopDetails.explanation ? `: ${stopDetails.explanation}` : "."}`, {
-        code: "ContentFiltered", stopDetails,
-      });
-    }
+    case "refusal":
+      return "refusal";
     case "pause_turn":
       throw new KiroHttpError("Kiro paused the response; native paused-turn resumption is not supported.", {
         code: "PausedTurn",
@@ -513,21 +520,27 @@ async function httpResponseError(response, auth, signal) {
   );
 }
 
+const PROFILE_LIMITS = new Set([
+  "HOURLY_REQUEST_COUNT", "DAILY_REQUEST_COUNT", "WEEKLY_REQUEST_COUNT", "MONTHLY_REQUEST_COUNT",
+  "USAGE_LIMIT_REACHED", "OVERAGE_REQUEST_LIMIT_EXCEEDED",
+]);
+
 function isTransientHttpError(error) {
   if (error?.contextOverflow) return false;
   if (isTransientNetworkError(error)) return true;
   if (!(error instanceof KiroHttpError)) return false;
   if (isPermanentServiceError(error.code, error.message)) return false;
-  if (["MONTHLY_REQUEST_COUNT", "DAILY_REQUEST_COUNT"].includes(error.reason)) return false;
+  if (PROFILE_LIMITS.has(error.reason) || error.reason === "CONVERSATION_LIMIT_EXCEEDED") return false;
   return isTransientStatus(error.status) ||
-    ["EmptyResponse", "InternalServerException", "ServiceUnavailableException", "ThrottlingException"]
+    ["InternalServerException", "ServiceUnavailableException", "ThrottlingException"]
       .includes(error.code?.split("#").at(-1));
 }
 
 /** An unbilled rejection by this account profile's credits or request limit. */
 export function isKiroQuotaError(error) {
-  if (!(error instanceof KiroHttpError) || error.metered || error.contextOverflow) return false;
-  if (["MONTHLY_REQUEST_COUNT", "DAILY_REQUEST_COUNT"].includes(error.reason)) return true;
+  if (!(error instanceof KiroHttpError) || error.metered || error.contextOverflow || error.stopDetails ||
+    error.reason === "CONVERSATION_LIMIT_EXCEEDED") return false;
+  if (PROFILE_LIMITS.has(error.reason)) return true;
   return error.status === 402 || /quota|usage[_-]?limit|credit|payment/i.test(error.code ?? "") ||
     /quota|monthly.*limit|insufficient.*credit|payment required/i.test(error.message);
 }
@@ -570,12 +583,13 @@ export function createHttpTransport({
 } = {}) {
   return async function runHttpTurn({
     model, context, contextWindow, cwd, signal, onText = () => {}, onReasoning = () => {}, sessionId, retry: turnRetry,
-    onRestart, continuePartial = false, onRetry,
-    modelRequestFieldsSchema, reasoning, disableReasoning, forceReasoningOff,
+    onRestart, continuePartial = false, onRetry, acceptEmptyResponse = false,
+    modelRequestFieldsSchema, reasoning, disableReasoning, forceReasoningOff, hideThinkingSummary, maxTokens, modelMaxTokens,
   }) {
     signal?.throwIfAborted();
     const prepared = prepareHttpRequest({
-      model, context, contextWindow, cwd, sessionId, provider, route, modelRequestFieldsSchema, reasoning, disableReasoning, forceReasoningOff,
+      model, context, contextWindow, cwd, sessionId, provider, route, modelRequestFieldsSchema,
+      reasoning, disableReasoning, forceReasoningOff, hideThinkingSummary, maxTokens, modelMaxTokens,
     });
     const { body } = prepared;
     if (continuePartial && onRestart)
@@ -591,6 +605,8 @@ export function createHttpTransport({
     let attemptReasoned = false;
     let attemptMetered = false;
     let turnMetered = false;
+    // A continuation is a distinct request, but its credits belong to the same OMP turn.
+    let credits;
     let upstreamModel;
     return retryOperation(async () => {
       // Refresh can itself wait through an outage; do it outside socket timeout.
@@ -599,25 +615,34 @@ export function createHttpTransport({
       // OMP blocks owned by this attempt. A new attempt never reuses or re-signs them.
       const reasoningBlocks = [];
       let thinking;
-      let usage;
+      let tokens;
+      let contextTokens;
+      let responseId;
+      let refusal;
       const calls = new Map();
       let stoppedCalls = 0;
       let stopReason;
       let outputEnded = false;
       const finish = () => {
-        const toolCalls = [...calls.values()].map((call) => {
+        // A length stop invalidates the entire handoff, including earlier parallel calls.
+        const toolCalls = stopReason === "length" ? [] : [...calls.values()].map((call) => {
           if (!call.stopped || !call.name)
             throw new KiroHttpError("Kiro returned an incomplete tool call.");
           return { type: "toolCall", id: call.id, name: call.name, arguments: call.arguments };
         });
         if (stopReason === "toolUse" && !toolCalls.length)
           throw new KiroHttpError("Kiro reported TOOL_USE without a tool call.", { code: "InvalidToolStop" });
-        if (attemptMetered && !toolCalls.length && !attemptText.trim())
-          throw new KiroHttpError("Kiro returned no usable metered response.", { code: "EmptyMeteredResponse" });
+        if (!toolCalls.length && !/\S/.test(attemptText) && !(acceptEmptyResponse && stopReason === "stop")) {
+          if (attemptMetered)
+            throw new KiroHttpError("Kiro returned no usable metered response.", { code: "EmptyMeteredResponse" });
+          throw new KiroHttpError("Kiro returned no final text or tool calls.", { code: "EmptyResponse" });
+        }
         endThinking();
+        const usage = finalUsage(tokens, contextTokens, credits);
         return {
           ...(toolCalls.length ? { toolCalls } : {}),
           ...(usage ? { usage } : {}),
+          ...(responseId ? { responseId: safeMessage(responseId, auth) } : {}),
           ...(upstreamModel ? { upstreamModel } : {}),
           stopReason: toolCalls.length ? "toolUse" : stopReason ?? "stop",
         };
@@ -638,11 +663,17 @@ export function createHttpTransport({
       }), request.signal);
       request.touch();
       if (!response.ok) throw await httpResponseError(response, auth, request.signal);
-      let seenEvent = false;
+      responseId = response.headers.get("x-amzn-requestid") ?? response.headers.get("x-amz-request-id");
       for await (const { headers, data } of decodeEventStream(response.body, request.signal, request.touch)) {
-        seenEvent = true;
         const kind = headers[":message-type"];
         const event = headers[":event-type"];
+        if (kind === "event" && event === "meteringEvent") {
+          // Even an unrecognized unit acknowledges billing and forbids identical replay.
+          attemptMetered = true;
+          turnMetered = true;
+        }
+        if (!data || typeof data !== "object" || Array.isArray(data))
+          throw new KiroHttpError("Invalid Kiro event payload.", { code: "InvalidEvent" });
         if (kind === "exception" || kind === "error" || (kind === "event" && STREAM_ERRORS.has(event))) {
           // Exception frames name the union member (`:exception-type: error` is
           // InternalServerException, for example transient model overload).
@@ -663,7 +694,20 @@ export function createHttpTransport({
           );
         }
         if (kind !== "event") throw new KiroHttpError("Invalid Kiro event-stream message type.");
+        const metadata = event === "metadataEvent" || event === "initial-response";
+        if (metadata) {
+          tokens = reportedUsage(data.tokenUsage, tokens);
+          if (typeof data.requestId === "string" && data.requestId) responseId = data.requestId;
+        }
+        const canStop = metadata || event === "assistantResponseEvent";
+        const reason = canStop && data.stopReason !== undefined ? reportedStop(data, auth) : undefined;
+        if (reason === "refusal" || (canStop && data.stopDetails?.refusal))
+          refusal = refusalError(data.stopDetails?.refusal, auth);
+        // Drain trailing usage frames after a classifier refusal, but publish no more output.
+        if (refusal && event !== "meteringEvent" && event !== "contextUsageEvent") continue;
         if (event === "assistantResponseEvent") {
+          if (data.content !== undefined && typeof data.content !== "string")
+            throw new KiroHttpError("Invalid Kiro assistant content.", { code: "InvalidEvent" });
           if (typeof data.modelId === "string" && data.modelId && data.modelId !== model)
             upstreamModel = data.modelId;
           if (typeof data.content === "string" && data.content) {
@@ -740,23 +784,16 @@ export function createHttpTransport({
             call.stopped = true;
             stoppedCalls++;
           }
-        } else if (event === "metadataEvent") {
-          usage = reportedUsage(data.tokenUsage, usage);
         } else if (event === "contextUsageEvent") {
           const percentage = data.contextUsagePercentage;
           if (Number.isFinite(contextWindow) && contextWindow > 0 &&
             Number.isFinite(percentage) && percentage >= 0 && percentage <= 100) {
-            (usage ??= emptyUsage()).contextTokens = Math.round((percentage / 100) * contextWindow);
+            contextTokens = Math.round((percentage / 100) * contextWindow);
           }
         } else if (event === "meteringEvent") {
-          // The event itself acknowledges billing, even if its units are unrecognized.
-          attemptMetered = true;
-          turnMetered = true;
-          // Credits are not dollars or token counts. Unknown meter units stay unmapped.
           if (Number.isFinite(data.usage) && data.usage >= 0 &&
-            typeof data.unit === "string" && /^credits?$/i.test(data.unit)) {
-            usage = { ...(usage ?? emptyUsage()), credits: { cost: data.usage } };
-          }
+            typeof data.unit === "string" && /^credits?$/i.test(data.unit))
+            credits = (credits ?? 0) + data.usage;
         } else if (event === "toolResultEvent") {
           throw new KiroHttpError("Kiro returned a server-side tool result; only actual OMP-executed tool results are supported.", {
             code: "UnsupportedServerToolResult",
@@ -769,30 +806,28 @@ export function createHttpTransport({
             { code: "InvalidState" },
           );
         }
-        if (event === "metadataEvent" || event === "initial-response" || event === "assistantResponseEvent") {
-          if (data.stopReason !== undefined) {
-            stopReason = reportedStop(data, auth);
-            outputEnded = true;
-          } else if (data.stopDetails?.refusal) {
-            reportedStop({ ...data, stopReason: "refusal" }, auth);
-          }
+        if (reason) {
+          if (stopReason !== "length") stopReason = reason;
+          outputEnded = true;
         }
       }
       signal?.throwIfAborted();
-      if (!seenEvent)
-        throw new KiroHttpError("Kiro returned no response events.", { code: "EmptyResponse" });
+      if (refusal) throw refusal;
       return finish();
-      } catch (error) {
+      } catch (cause) {
+        const error = refusal ?? cause;
         // Only a transport cut after an explicit, validated stop can count as
         // complete. A paid but unfinished attempt may not release buffered tools.
         if (attemptMetered && outputEnded && !signal?.aborted &&
           (isTransientNetworkError(error) || error?.message === "Truncated AWS event stream") &&
-          stoppedCalls === calls.size &&
-          (calls.size ? stopReason === "toolUse" : stopReason !== "toolUse" && attemptText.trim())) {
+          (stopReason === "toolUse" ? calls.size > 0 && stoppedCalls === calls.size :
+            (!calls.size || stopReason === "length") && /\S/.test(attemptText))) {
           return finish();
         }
         if (error instanceof Error && !signal?.aborted) {
+          const usage = finalUsage(tokens, contextTokens, credits);
           if (usage) error.usage = usage;
+          if (responseId) error.responseId = safeMessage(responseId, auth);
           if (upstreamModel) error.upstreamModel = upstreamModel;
         }
         // Failed-attempt reasoning stays display-only: no signature or opaque replay.
@@ -834,6 +869,7 @@ export function createHttpTransport({
       if (turnMetered && !signal?.aborted) {
         const billedError = error instanceof Error ? error : new KiroHttpError("Kiro did not finish the billed response.");
         billedError.metered = true;
+        if (!billedError.usage && credits !== undefined) billedError.usage = finalUsage(undefined, undefined, credits);
         throw billedError;
       }
       throw error;
@@ -850,7 +886,7 @@ export async function discoverHttpModels({
   retry,
 } = {}) {
   let auth = await authProvider({ signal, fetchImpl, retry });
-  const models = [];
+  const models = new Map();
   const seenTokens = new Set();
   let nextToken;
   do {
@@ -885,18 +921,24 @@ export async function discoverHttpModels({
     if (!Array.isArray(data.models))
       throw new KiroHttpError("Kiro model catalog returned no models array.");
     for (const model of data.models) {
-      if (typeof model.modelId !== "string" || !model.modelId)
+      if (typeof model?.modelId !== "string" || !model.modelId.trim() || /[\p{Cc}\p{Cf}]/u.test(model.modelId))
         throw new KiroHttpError("Kiro model catalog returned an invalid model ID.");
+      if (models.has(model.modelId)) continue;
       const inputLimit = model.tokenLimits?.maxInputTokens;
       const outputLimit = model.tokenLimits?.maxOutputTokens;
+      const maxTokens = Number.isSafeInteger(outputLimit) && outputLimit > 0 ? outputLimit : undefined;
       const schema = model.additionalModelRequestFieldsSchema;
       kiroThinkingConfig(schema);
-      models.push({
+      kiroOutputLimit(schema, maxTokens);
+      models.set(model.modelId, {
         id: model.modelId,
-        name: model.modelName || model.modelId,
-        ...(Number.isFinite(inputLimit) && inputLimit > 0 ? { contextWindow: inputLimit } : {}),
-        ...(Number.isFinite(outputLimit) && outputLimit > 0 ? { maxTokens: outputLimit } : {}),
-        ...(Array.isArray(model.supportedInputTypes) ? { supportedInputTypes: model.supportedInputTypes } : {}),
+        name: typeof model.modelName === "string" && model.modelName.trim() && !/[\p{Cc}\p{Cf}]/u.test(model.modelName)
+          ? model.modelName : model.modelId,
+        ...(Number.isSafeInteger(inputLimit) && inputLimit > 0 ? { contextWindow: inputLimit } : {}),
+        ...(maxTokens !== undefined ? { maxTokens } : {}),
+        ...(Array.isArray(model.supportedInputTypes) ? {
+          supportedInputTypes: model.supportedInputTypes.filter((type) => typeof type === "string" && type.trim()),
+        } : {}),
         ...(schema == null ? {} : { additionalModelRequestFieldsSchema: schema }),
       });
     }
@@ -907,5 +949,5 @@ export async function discoverHttpModels({
       seenTokens.add(nextToken);
     }
   } while (nextToken);
-  return models;
+  return [...models.values()];
 }

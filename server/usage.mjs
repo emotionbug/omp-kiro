@@ -146,7 +146,8 @@ function normalizeUsage(payload, now) {
     // addOnMetadata is the current projection of the legacy overageCredits
     // list. The live service returns both for the same purchase; choose ONE.
     const metadata = row.addOnMetadata == null ? null : object(row.addOnMetadata);
-    const addOns = metadata ? list(metadata.addOns) : list(row.overageCredits ?? []);
+    const current = list(metadata?.addOns ?? []);
+    const addOns = current.length ? current : list(row.overageCredits ?? []);
     let addOnUsed = 0;
     let addOnLimit = 0;
     addOns.forEach((addOn, i) => {
@@ -161,13 +162,12 @@ function normalizeUsage(payload, now) {
     });
     // Aggregate metadata is a cross-check, not another credit pool. Tolerate
     // floating-point summation noise, but not missing purchases or truncation.
-    if (metadata) {
+    if (metadata && (metadata.addOnTotalUsage !== undefined || metadata.addOnTotalLimit !== undefined)) {
+      const used = number(metadata.addOnTotalUsage);
+      const limit = number(metadata.addOnTotalLimit);
       const matches = (a, b) => Math.abs(a - b) <= Math.max(1, a, b) * 1e-10;
-      if (
-        !matches(number(metadata.addOnTotalUsage), addOnUsed) ||
-        !matches(number(metadata.addOnTotalLimit), addOnLimit)
-      )
-        fail();
+      // Empty current projections can report two zeros alongside real legacy purchases.
+      if ((current.length || used || limit) && (!matches(used, addOnUsed) || !matches(limit, addOnLimit))) fail();
     }
 
     if (row.currentOverages !== undefined || row.currentOveragesWithPrecision !== undefined) {

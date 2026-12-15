@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createServer } from "node:http";
-import { buildHttpRequest, createHttpTransport, discoverHttpModels } from "../server/http.mjs";
+import { buildHttpRequest, createHttpTransport, discoverHttpModels, isKiroQuotaError } from "../server/http.mjs";
 import { crc32, decodeEventStream } from "../server/eventstream.mjs";
 
 const auth = {
@@ -266,6 +266,11 @@ test("framed text and interleaved tool fragments assemble native calls and repor
     assert.equal(JSON.parse(request.body).profileArn, auth.profile_arn);
     assert.equal(request.headers["x-amzn-kiro-profile-arn"], undefined);
     assert.equal(request.headers["x-amzn-codewhisperer-optout"], "true");
+    assert.equal(request.headers["x-amzn-kiro-agent-mode"], "vibe");
+    const body = JSON.parse(request.body);
+    assert.equal(body.agentMode, undefined);
+    assert.equal(body.conversationState.agentTaskType, "vibe");
+    assert.equal(body.conversationState.rootConversationId, body.conversationState.conversationId);
     assert.equal(request.headers["x-amzn-kiro-attempt"], "1;max=0");
     assert.equal(request.headers["x-amzn-kiro-fallback"], "0;max=0");
     assert.equal(request.headers["amz-sdk-request"], "attempt=1; max=0");
@@ -668,6 +673,7 @@ test("catalog uses direct metadata, preserves reported limits and follows pagina
       assert.equal(url.search, "");
       assert.equal(request.headers["x-amzn-codewhisperer-optout"], "true");
       assert.equal(request.headers["amz-sdk-request"], "attempt=1; max=1");
+      assert.equal(request.headers["x-amzn-kiro-agent-mode"], undefined);
       assert.match(request.headers["x-amz-user-agent"], /api\/kirocontrolplanebearer\/.* m\/F,C /);
       assert.equal(
         request.headers["x-amz-target"],
@@ -685,14 +691,14 @@ test("catalog uses direct metadata, preserves reported limits and follows pagina
       assert.equal(input.nextToken, "next");
       return Response.json({
         models: [{
-          modelId: "two", modelName: "Two", tokenLimits: { maxOutputTokens: 8000 },
+          modelId: "two", modelName: "Two", tokenLimits: { maxInputTokens: 1.5, maxOutputTokens: 8000 },
           additionalModelRequestFieldsSchema: null,
-        }],
+        }, { modelId: "one", modelName: "Duplicate" }],
       });
     },
   });
   assert.deepEqual(models, [
-    { id: "one", name: "One", contextWindow: 200000, supportedInputTypes: ["TEXT", "IMAGE", { future: true }, null],
+    { id: "one", name: "One", contextWindow: 200000, supportedInputTypes: ["TEXT", "IMAGE"],
       additionalModelRequestFieldsSchema: effortSchema },
     { id: "two", name: "Two", maxTokens: 8000 },
   ]);
@@ -721,7 +727,11 @@ test("API key runtime and model discovery use the pinned region and omit OAuth p
 });
 
 test("discovery rejects malformed effort metadata rather than dropping it", async () => {
-  for (const schema of [[], "{}", 1, { properties: { reasoning: { properties: { effort: { enum: "high" } } } } }]) {
+  for (const schema of [
+    [], "{}", 1, { properties: { reasoning: { properties: { effort: { enum: "high" } } } } },
+    { properties: { max_tokens: { minimum: 5000, maximum: 1000 } } },
+    { properties: { max_tokens: { type: "string" } } },
+  ]) {
     await assert.rejects(discoverHttpModels({
       authProvider: async () => auth,
       fetchImpl: async () => Response.json({
@@ -1540,6 +1550,68 @@ test("refusal, paused turns, handoff compaction and unknown stops never release 
   }
 });
 
+test("clean empty, metadata-only and reasoning-only streams are not ordinary completions or retried", async () => {
+  for (const frames of [
+    [], [frame("initial-response", { requestId: "abc" })], [endTurn],
+    [frame("assistantResponseEvent", { content: " \n" })], [reasoningFrame({ text: "Working" }), endTurn],
+  ]) {
+    let attempts = 0;
+    const run = transport(async () => { attempts++; return response(frames); });
+    await assert.rejects(run({ model: "model", context, retry: fastRetry }), { code: "EmptyResponse" });
+    assert.equal(attempts, 1);
+  }
+  const run = transport(async () => response([endTurn, billingFrame]));
+  const result = await run({ model: "model", context, acceptEmptyResponse: true });
+  assert.equal(result.stopReason, "stop");
+  assert.deepEqual(result.usage.credits, { cost: 0.5 });
+  assert.equal(result.usage.tokensMissing, true);
+});
+
+test("length and refusal metadata override buffered tools, including contradictory completion signals", async () => {
+  const cut = await transport(async () => response([
+    frame("assistantResponseEvent", { content: "Partial" }), toolFrame("a"),
+    frame("metadataEvent", { stopReason: "MODEL_CONTEXT_WINDOW_EXCEEDED" }), toolHandoff,
+  ]))({ model: "model", context });
+  assert.equal(cut.stopReason, "length");
+  assert.equal(cut.toolCalls, undefined);
+  const text = [];
+  const run = transport(async () => response([
+    toolFrame("a"), frame("metadataEvent", {
+      stopReason: "TOOL_USE", stopDetails: { refusal: { explanation: "Blocked" } },
+    }),
+    frame("assistantResponseEvent", { content: "not for display" }), billingFrame,
+  ]));
+  await assert.rejects(run({ model: "model", context, onText: (value) => text.push(value) }), (error) => {
+    assert.equal(error.code, "ContentFiltered");
+    assert.equal(error.metered, true);
+    assert.deepEqual(error.usage.credits, { cost: 0.5 });
+    return true;
+  });
+  assert.deepEqual(text, []);
+});
+
+test("malformed events after a buffered tool cannot release it as a successful turn", async () => {
+  for (const invalid of [null, [], { content: 42 }]) {
+    const run = transport(async () => response([toolFrame("one"), frame("assistantResponseEvent", invalid)]));
+    await assert.rejects(run({ model: "model", context }), { code: "InvalidEvent" });
+  }
+});
+
+test("token buckets merge across initial and metadata frames; only explicit credit meters accumulate", async () => {
+  const result = await transport(async () => response([
+    frame("initial-response", { requestId: "early", tokenUsage: { uncachedInputTokens: 12 } }),
+    billingFrame, frame("meteringEvent", { usage: 0.25, unit: "credit" }),
+    frame("meteringEvent", { usage: 900, unit: "tokens" }),
+    frame("metadataEvent", { requestId: "final", tokenUsage: { cacheWriteInputTokens: 2, cacheReadInputTokens: 4 } }),
+    frame("assistantResponseEvent", { content: "Answer" }),
+    frame("metadataEvent", { tokenUsage: { outputTokens: 8 } }),
+  ]))({ model: "model", context });
+  assert.equal(result.responseId, "final");
+  assert.equal(result.usage.totalTokens, 26);
+  assert.deepEqual(result.usage.credits, { cost: 0.75 });
+  assert.equal(result.usage.tokensMissing, undefined);
+});
+
 test("partial token metadata merges and credit metering never becomes dollars or estimated context tokens", async () => {
   const result = await transport(async () => response([
     frame("meteringEvent", { usage: 0.25, unit: "credit", unitPlural: "credits" }),
@@ -1578,12 +1650,35 @@ test("context percentage maps to the supplied window and only valid context even
   assert.equal(zero.usage.totalTokens, 0);
 });
 
+test("only account limits, not conversation limits, mark a pooled profile as exhausted", async () => {
+  for (const [reason, exhausted] of [
+    ["WEEKLY_REQUEST_COUNT", true], ["OVERAGE_REQUEST_LIMIT_EXCEEDED", true], ["CONVERSATION_LIMIT_EXCEEDED", false],
+  ]) {
+    let attempts = 0;
+    const run = transport(async () => {
+      attempts++;
+      return Response.json({ __type: "ServiceQuotaExceededException", reason }, { status: 429 });
+    });
+    await assert.rejects(run({ model: "model", context, retry: fastRetry }), (error) => {
+      assert.equal(error.reason, reason);
+      assert.equal(isKiroQuotaError(error), exhausted);
+      return true;
+    });
+    assert.equal(attempts, 1);
+  }
+});
+
 test("native event error variants honor transient versus quota classification", async () => {
   for (const [event, reason, retryable] of [
     ["error", undefined, true], ["serviceUnavailableError", undefined, true],
     ["throttlingError", "INSUFFICIENT_MODEL_CAPACITY", true],
     ["throttlingError", "MONTHLY_REQUEST_COUNT", false],
     ["throttlingError", "DAILY_REQUEST_COUNT", false],
+    ["throttlingError", "WEEKLY_REQUEST_COUNT", false],
+    ["throttlingError", "HOURLY_REQUEST_COUNT", false],
+    ["throttlingError", "USAGE_LIMIT_REACHED", false],
+    ["throttlingError", "OVERAGE_REQUEST_LIMIT_EXCEEDED", false],
+    ["throttlingError", "CREDIT_CONSUMPTION_RATE_EXCEEDED", true],
     ["validationError", undefined, false],
   ]) {
     let attempts = 0;
@@ -1688,6 +1783,11 @@ test("metered transport cuts salvage verified terminal text and fully stopped to
       frame("assistantResponseEvent", { content: "Complete" }), endTurn, billingFrame, tail,
     ]), "stop", []],
     [() => interruptedResponse([toolFrame("one"), toolFrame("two"), toolHandoff, billingFrame]), "toolUse", ["one", "two"]],
+    [() => interruptedResponse([
+      frame("assistantResponseEvent", { content: "Partial" }),
+      frame("toolUseEvent", { toolUseId: "unfinished", name: "read", input: "{" }),
+      frame("metadataEvent", { stopReason: "MAX_TOKENS" }), billingFrame,
+    ]), "length", []],
   ]) {
     let attempts = 0;
     const stream = streamRecorder();
@@ -1760,6 +1860,7 @@ test("metered partial text can continue with a distinct request and never reatta
   });
   assert.equal(bodies.length, 2);
   assert.deepEqual(text, ["Partial ", "rest"]);
+  assert.deepEqual(result.usage.credits, { cost: 0.5 });
   assert.equal(result.stopReason, "stop");
   assert.equal(result.toolCalls, undefined);
   const first = JSON.parse(bodies[0]).conversationState.currentMessage;
@@ -1801,8 +1902,12 @@ test("a distinct continuation also fails before send if committed text overflows
       return interruptedResponse([frame("assistantResponseEvent", { content: "a".repeat(4200) }), billingFrame]);
     },
   });
-  await assert.rejects(run({ model: "model", context, contextWindow: 1000, continuePartial: true }), {
-    contextOverflow: true, metered: true, message: /^Kiro prompt is too long/,
+  await assert.rejects(run({ model: "model", context, contextWindow: 1000, continuePartial: true }), (error) => {
+    assert.equal(error.contextOverflow, true);
+    assert.equal(error.metered, true);
+    assert.match(error.message, /^Kiro prompt is too long/);
+    assert.deepEqual(error.usage.credits, { cost: 0.5 });
+    return true;
   });
   assert.equal(attempts, 1);
 });

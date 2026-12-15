@@ -32,6 +32,7 @@ register(`data:text/javascript,${encodeURIComponent(`
   export async function resolve(specifier, context, nextResolve) {
     if (specifier === "@oh-my-pi/pi-ai") return {
       url: "data:text/javascript," + encodeURIComponent(\`
+        export function toolWireSchema({ parameters }) { return parameters.toJsonSchema?.() ?? parameters; }
         export class AssistantMessageEventStream {
           events = [];
           completion = Promise.withResolvers();
