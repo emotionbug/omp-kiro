@@ -1,8 +1,9 @@
 import { randomUUID } from "node:crypto";
-import { chmod, mkdir, open, stat } from "node:fs/promises";
 import { homedir } from "node:os";
-import { dirname, isAbsolute, join } from "node:path";
+import { isAbsolute, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import { DEFAULT_ACCOUNT, validateKiroAccount } from "./accounts.mjs";
+import { openDatabase, openStore, STORE_NAME, storePath } from "./store.mjs";
 import { refreshSocial } from "./social-login.mjs";
 import { isKiroOidcRegion, refreshOidc } from "./oidc-login.mjs";
 import { kiroCatalogAccountId, validateKiroModelRows } from "./model-catalog.mjs";
@@ -40,60 +41,53 @@ export function authFilePath(value, env = process.env) {
   value ??= env.OMP_KIRO_AUTH_FILE;
   if (value) {
     if (!isAbsolute(value)) throw new KiroAuthError("OMP_KIRO_AUTH_FILE must be an absolute path.");
-    return value;
+    return storePath(value);
   }
   const config = env.XDG_CONFIG_HOME;
   const home = env.HOME && isAbsolute(env.HOME) ? env.HOME : homedir();
   const root = config && isAbsolute(config) ? config : join(home, ".config");
-  return join(root, "omp-kiro", "auth.sqlite3");
+  return join(root, "omp-kiro", STORE_NAME);
 }
 
-async function openDatabase(path, readOnly) {
+// A broken derived row must not cost the user a valid login. Never infer a
+// profile assignment from the old selection, even when it was the only one.
+function prepareLegacy(rows) {
+  const active = JSON.parse(rows.get(ACTIVE));
+  if (active?.kind === "logged-out") {
+    rows.clear();
+    rows.set(ACTIVE, JSON.stringify(active));
+    return;
+  }
+  const credential = validateCredential(active);
+  const catalog = credential.kind !== "api-key" && parseProfileCatalog(rows.get(PROFILES) ?? null);
+  if (!catalog) rows.delete(PROFILES);
+  const assigned = new Set();
+  if (catalog) {
+    const regions = kiroProfileRegions(credential);
+    for (const { arn, region } of catalog.profiles)
+      if (regions.includes(region)) assigned.add(arn);
+  }
+  if (!assigned.has(credential.profile_arn)) delete credential.profile_arn;
+  validateRoute(credential);
+  // Catalog writes compare the serialized credential to the current row.
+  rows.set(ACTIVE, JSON.stringify(credential));
+  for (const [key, raw] of rows) {
+    if (!key.startsWith(MODEL_CACHE_PREFIX)) continue;
+    const route = key.slice(MODEL_CACHE_PREFIX.length);
+    const isKey = credential.kind === "api-key";
+    try {
+      if ((isKey ? route === "api-key" : assigned.has(route)) &&
+          cachedModels(raw, credential, isKey ? undefined : route)) continue;
+    } catch { /* Rebuild malformed model metadata on the next discovery. */ }
+    rows.delete(key);
+  }
+}
+
+function accountStore(authFile, write = false) {
   try {
-    let db;
-    if (process.versions.bun) {
-      const { Database } = await import("bun:sqlite");
-      db = new Database(path, { readonly: readOnly, create: false });
-    } else {
-      const { DatabaseSync } = await import("node:sqlite");
-      db = new DatabaseSync(path, { readOnly });
-    }
-    db.exec("PRAGMA busy_timeout = 5000");
-    return db;
+    return openStore(authFile, write, prepareLegacy);
   } catch {
-    throw new KiroAuthError(
-      "Cannot open authentication storage; use Node >=22.13 or Bun and check file permissions.",
-    );
-  }
-}
-
-async function exists(path) {
-  try {
-    await stat(path);
-    return true;
-  } catch (error) {
-    if (error.code === "ENOENT") return false;
-    throw error;
-  }
-}
-
-async function writableDatabase(path) {
-  await mkdir(dirname(path), { recursive: true, mode: 0o700 });
-  try {
-    const handle = await open(path, "wx", 0o600);
-    await handle.close();
-  } catch (error) {
-    if (error.code !== "EEXIST") throw error;
-  }
-  await chmod(path, 0o600);
-  const db = await openDatabase(path, false);
-  try {
-    db.exec("PRAGMA secure_delete = ON");
-    db.exec("CREATE TABLE IF NOT EXISTS credentials (id TEXT PRIMARY KEY, value TEXT NOT NULL)");
-    return db;
-  } catch (error) {
-    db.close();
-    throw error;
+    throw new KiroAuthError("Cannot open Kiro account storage; check the database, permissions and Node >=22.13 or Bun.");
   }
 }
 
@@ -113,8 +107,8 @@ function apiKeyCredential(key, region) {
   };
 }
 
-function envCredential(useEnv, env) {
-  if (useEnv && env.KIRO_API_KEY !== undefined && env.KIRO_API_KEY !== "")
+function envCredential(account, useEnv, env) {
+  if (account === DEFAULT_ACCOUNT && useEnv && env.KIRO_API_KEY !== undefined && env.KIRO_API_KEY !== "")
     return apiKeyCredential(env.KIRO_API_KEY, env.KIRO_API_REGION);
   return null;
 }
@@ -217,36 +211,29 @@ function validateCredential(value) {
   ) {
     throw new KiroAuthError("Incomplete managed Kiro credentials; run omp-kiro login again.");
   }
-  // Registration and refresh state may be missing in an older row. Inspect
-  // those fields during the leased refresh so it can disable the exact row.
+  // Check refresh state under the lease so terminal failures disable only the affected grant.
   return value;
 }
 
-async function readRow(id, { authFile, signal }, relatedId, includeProfiles = false) {
+function readRow(id, { authFile, account, signal }, relatedId, includeProfiles = false) {
   signal?.throwIfAborted();
-  if (!(await exists(authFile))) return null;
-  const db = await openDatabase(authFile, true);
+  validateKiroAccount(account);
+  const db = accountStore(authFile);
+  if (!db) return null;
   try {
-    if (
-      !db
-        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?")
-        .get("credentials")
-    )
-      return null;
-    signal?.throwIfAborted();
     if (relatedId === undefined)
-      return db.prepare("SELECT value FROM credentials WHERE id = ?").get(id)?.value ?? null;
-    return db.prepare(`SELECT (SELECT value FROM credentials WHERE id = ?) AS value,
-        (SELECT value FROM credentials WHERE id = ?) AS related
-        ${includeProfiles ? ", (SELECT value FROM credentials WHERE id = ?) AS profiles" : ""}`)
-      .get(id, relatedId, ...(includeProfiles ? [PROFILES] : []));
+      return db.prepare("SELECT value FROM credentials WHERE account = ? AND id = ?").get(account, id)?.value ?? null;
+    return db.prepare(`SELECT (SELECT value FROM credentials WHERE account = ? AND id = ?) AS value,
+        (SELECT value FROM credentials WHERE account = ? AND id = ?) AS related
+        ${includeProfiles ? ", (SELECT value FROM credentials WHERE account = ? AND id = ?) AS profiles" : ""}`)
+      .get(account, id, account, relatedId, ...(includeProfiles ? [account, PROFILES] : []));
   } finally {
     db.close();
   }
 }
 
-export async function readAuthSnapshot({ authFile = authFilePath(), signal } = {}) {
-  return readRow(ACTIVE, { authFile, signal });
+export async function readAuthSnapshot({ authFile = authFilePath(), account = DEFAULT_ACCOUNT, signal } = {}) {
+  return readRow(ACTIVE, { authFile, account, signal });
 }
 
 function parseCredential(raw, { allowSignedOut = false, allowDisabled = false } = {}) {
@@ -264,32 +251,32 @@ function parseCredential(raw, { allowSignedOut = false, allowDisabled = false } 
 
 // Usage-source fetches must never rotate or persist a credential.
 export async function readKiroAuth({
-  authFile = authFilePath(), useEnv = authFile === authFilePath(), env = process.env, signal,
+  authFile = authFilePath(), account = DEFAULT_ACCOUNT, useEnv = authFile === authFilePath(), env = process.env, signal,
 } = {}) {
   signal?.throwIfAborted();
-  return envCredential(useEnv, env) ?? validateRoute(parseCredential(await readAuthSnapshot({ authFile, signal })));
+  return envCredential(account, useEnv, env) ?? validateRoute(parseCredential(await readAuthSnapshot({ authFile, account, signal })));
 }
 
-function writeActive(db, value, expectedRaw) {
+function writeActive(db, account, value, expectedRaw) {
   const result = expectedRaw === null
-    ? db.prepare("INSERT OR IGNORE INTO credentials (id, value) VALUES (?, ?)").run(ACTIVE, value)
+    ? db.prepare("INSERT OR IGNORE INTO credentials (account, id, value) VALUES (?, ?, ?)").run(account, ACTIVE, value)
     : expectedRaw !== undefined
-      ? db.prepare("UPDATE credentials SET value = ? WHERE id = ? AND value = ?").run(value, ACTIVE, expectedRaw)
+      ? db.prepare("UPDATE credentials SET value = ? WHERE account = ? AND id = ? AND value = ?")
+        .run(value, account, ACTIVE, expectedRaw)
       : db.prepare(
-        "INSERT INTO credentials (id, value) VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET value = excluded.value",
-      ).run(ACTIVE, value);
+        "INSERT INTO credentials (account, id, value) VALUES (?, ?, ?) ON CONFLICT(account, id) DO UPDATE SET value = excluded.value",
+      ).run(account, ACTIVE, value);
   if (Number(result.changes) !== 1) throw changedCredential();
 }
 
-function replaceLogin(db, value, expectedRaw, profileCatalog) {
+function replaceLogin(db, account, value, expectedRaw, profileCatalog) {
   db.exec("BEGIN IMMEDIATE");
   try {
-    writeActive(db, value, expectedRaw);
-    // A new login must not inherit the previous login's catalogs or refresh lease.
-    db.prepare("DELETE FROM credentials WHERE id IN (?, ?) OR id GLOB ?")
-      .run(PROFILES, REFRESH_LEASE, `${MODEL_CACHE_PREFIX}*`);
+    writeActive(db, account, value, expectedRaw);
+    // Clear only this login's profile list, model rows and lease.
+    db.prepare("DELETE FROM credentials WHERE account = ? AND id <> ?").run(account, ACTIVE);
     if (profileCatalog !== undefined)
-      db.prepare("INSERT INTO credentials (id, value) VALUES (?, ?)").run(PROFILES, profileCatalog);
+      db.prepare("INSERT INTO credentials (account, id, value) VALUES (?, ?, ?)").run(account, PROFILES, profileCatalog);
     db.exec("COMMIT");
   } catch (error) {
     if (db.inTransaction) db.exec("ROLLBACK");
@@ -299,16 +286,16 @@ function replaceLogin(db, value, expectedRaw, profileCatalog) {
 
 export async function saveKiroAuth(
   credential,
-  { authFile = authFilePath(), expectedRaw, signal, replacesLogin = false, profiles } = {},
+  { authFile = authFilePath(), account = DEFAULT_ACCOUNT, expectedRaw, signal, replacesLogin = false, profiles } = {},
 ) {
   signal?.throwIfAborted();
+  validateKiroAccount(account);
   validateRoute(validateCredential(credential));
   const value = JSON.stringify(credential);
-  const db = await writableDatabase(authFile);
+  const db = accountStore(authFile, true);
   try {
-    signal?.throwIfAborted();
-    if (replacesLogin) replaceLogin(db, value, expectedRaw, profiles === undefined ? undefined : profileCatalogValue(profiles));
-    else writeActive(db, value, expectedRaw);
+    if (replacesLogin) replaceLogin(db, account, value, expectedRaw, profiles === undefined ? undefined : profileCatalogValue(profiles));
+    else writeActive(db, account, value, expectedRaw);
     return credential;
   } finally {
     db.close();
@@ -327,23 +314,27 @@ function ownsModelRoute(credential, profileArn, rawProfiles) {
   if (!profileArn) return credential.kind === "api-key";
   if (credential.kind === "api-key") return false;
   profileArnFor(credential, profileArn);
-  const catalog = parseProfileCatalog(rawProfiles);
-  return catalog ? catalog.profiles.some(({ arn }) => arn === profileArn) : credential.profile_arn === profileArn;
+  return parseProfileCatalog(rawProfiles)?.profiles.some(({ arn }) => arn === profileArn) ?? false;
+}
+
+function cachedModels(raw, credential, profileArn) {
+  if (!raw || Buffer.byteLength(raw) > MAX_MODEL_CACHE_BYTES) return undefined;
+  const cached = JSON.parse(raw);
+  if (cached?.version !== 1 || cached.accountId !== modelCacheAccountId(credential, profileArn))
+    return undefined;
+  return validateKiroModelRows(cached.models);
 }
 
 /** Read only the model metadata for this currently usable route. Never refresh auth. */
-export async function readCachedKiroModels({ authFile, profileArn, useEnv, signal }) {
-  const fromEnv = envCredential(useEnv, process.env);
+export async function readCachedKiroModels({ authFile, account = DEFAULT_ACCOUNT, profileArn, useEnv, signal }) {
+  const fromEnv = envCredential(account, useEnv, process.env);
   const key = modelCacheKey(profileArn, fromEnv);
-  const row = await readRow(ACTIVE, { authFile, signal }, key, Boolean(profileArn));
-  if (!row?.related || Buffer.byteLength(row.related) > MAX_MODEL_CACHE_BYTES) return undefined;
+  const row = readRow(ACTIVE, { authFile, account, signal }, key, Boolean(profileArn));
+  if (!row?.related) return undefined;
   try {
     const credential = fromEnv ?? validateRoute(parseCredential(row.value));
     if (!ownsModelRoute(credential, profileArn, row.profiles)) return undefined;
-    const cached = JSON.parse(row.related);
-    if (cached?.version !== 1 || cached.accountId !== modelCacheAccountId(credential, profileArn))
-      return undefined;
-    return validateKiroModelRows(cached.models);
+    return cachedModels(row.related, credential, profileArn);
   } catch {
     // Invalid or stale metadata is a cache miss, never a replacement model.
     return undefined;
@@ -351,10 +342,10 @@ export async function readCachedKiroModels({ authFile, profileArn, useEnv, signa
 }
 
 /** Persist discovery only for the active login that actually served it. */
-export async function saveCachedKiroModels(models, { authFile, profileArn, useEnv, credential, signal }) {
+export async function saveCachedKiroModels(models, { authFile, account = DEFAULT_ACCOUNT, profileArn, useEnv, credential, signal }) {
   validateKiroModelRows(models);
-  const fromEnv = envCredential(useEnv, process.env);
-  const row = fromEnv ? null : await readRow(ACTIVE, { authFile, signal }, PROFILES);
+  const fromEnv = envCredential(account, useEnv, process.env);
+  const row = fromEnv ? null : readRow(ACTIVE, { authFile, account, signal }, PROFILES);
   const expectedRaw = row?.value ?? null;
   const active = fromEnv ?? validateRoute(parseCredential(expectedRaw));
   if (active.kind !== credential.kind || active.provider !== credential.provider ||
@@ -367,58 +358,76 @@ export async function saveCachedKiroModels(models, { authFile, profileArn, useEn
   const value = JSON.stringify({ version: 1, accountId: modelCacheAccountId(active, profileArn), models });
   if (Buffer.byteLength(value) > MAX_MODEL_CACHE_BYTES)
     throw new KiroAuthError("The Kiro model catalog exceeds the managed cache size limit.");
-  const db = await writableDatabase(authFile);
+  signal?.throwIfAborted();
+  const db = accountStore(authFile, true);
   try {
-    signal?.throwIfAborted();
-    const result = db.prepare(`INSERT INTO credentials (id, value)
-      SELECT ?, ? WHERE ? OR (
-        EXISTS (SELECT 1 FROM credentials WHERE id = ? AND value = ?) AND
-        (SELECT value FROM credentials WHERE id = ?) IS ?
-      ) ON CONFLICT(id) DO UPDATE SET value = excluded.value`)
-      .run(key, value, fromEnv ? 1 : 0, ACTIVE, expectedRaw, PROFILES, row?.related ?? null);
+    const result = db.prepare(`INSERT INTO credentials (account, id, value)
+      SELECT ?, ?, ? WHERE ? OR (
+        EXISTS (SELECT 1 FROM credentials WHERE account = ? AND id = ? AND value = ?) AND
+        (SELECT value FROM credentials WHERE account = ? AND id = ?) IS ?
+      ) ON CONFLICT(account, id) DO UPDATE SET value = excluded.value`)
+      .run(account, key, value, fromEnv ? 1 : 0, account, ACTIVE, expectedRaw, account, PROFILES, row?.related ?? null);
     if (Number(result.changes) !== 1) throw changedCredential();
   } finally {
     db.close();
   }
 }
 
-export async function logoutKiroAuth({ authFile = authFilePath(), signal } = {}) {
+export async function logoutKiroAuth({ authFile = authFilePath(), account = DEFAULT_ACCOUNT, signal } = {}) {
   signal?.throwIfAborted();
-  const db = await writableDatabase(authFile);
+  validateKiroAccount(account);
+  const db = accountStore(authFile, true);
   try {
-    signal?.throwIfAborted();
     // A tombstone prevents an earlier login/refresh from resurrecting credentials.
     const value = JSON.stringify({ kind: "logged-out", revision: randomUUID() });
-    replaceLogin(db, value);
+    replaceLogin(db, account, value);
   } finally {
     db.close();
   }
 }
 
 export async function getKiroAuthStatus({
-  authFile = authFilePath(), useEnv = authFile === authFilePath(), env = process.env, now = Date.now, signal,
+  authFile = authFilePath(), account = DEFAULT_ACCOUNT, useEnv = authFile === authFilePath(), env = process.env, now = Date.now, signal,
 } = {}) {
   signal?.throwIfAborted();
-  const credential = envCredential(useEnv, env) ?? parseCredential(await readAuthSnapshot({ authFile, signal }), {
+  const credential = envCredential(account, useEnv, env) ?? parseCredential(await readAuthSnapshot({ authFile, account, signal }), {
     allowSignedOut: true, allowDisabled: true,
   });
   return credentialStatus(credential, authFile, now);
 }
 
-/** Read the login and its catalog from a single SQLite snapshot. */
-export async function readKiroAccount({ authFile, useEnv, now, env = process.env, signal }) {
+/** Read every login and its complete profile list in one SQLite snapshot. */
+export async function listKiroAccounts({
+  authFile = authFilePath(), now = Date.now, env = process.env, useEnv = authFile === authFilePath(), signal,
+} = {}) {
   signal?.throwIfAborted();
-  const fromEnv = envCredential(useEnv, env);
-  const row = fromEnv ? null : await readRow(ACTIVE, { authFile, signal }, PROFILES);
-  const credential = fromEnv ?? parseCredential(row?.value ?? null, {
-    allowSignedOut: true, allowDisabled: true,
+  const db = accountStore(authFile);
+  let rows;
+  try {
+    rows = db ? db.prepare(`SELECT a.account AS name, a.value, p.value AS profiles
+      FROM credentials a LEFT JOIN credentials p ON p.account = a.account AND p.id = ?
+      WHERE a.id = ? ORDER BY a.account <> ?, a.account`).all(PROFILES, ACTIVE, DEFAULT_ACCOUNT) : [];
+  } finally {
+    db?.close();
+  }
+  if (useEnv && env.KIRO_API_KEY && rows[0]?.name !== DEFAULT_ACCOUNT) rows.unshift({ name: DEFAULT_ACCOUNT });
+  return rows.map(({ name, value, profiles }) => {
+    try {
+      const credential = envCredential(name, useEnv, env) ?? parseCredential(value, {
+        allowSignedOut: true, allowDisabled: true,
+      });
+      const status = credentialStatus(credential, authFile, now);
+      if (!credential || status.disabled || credential.kind === "api-key")
+        return { name, authFile, status, selectedArn: null, catalog: null };
+      validateRoute(credential);
+      if (credential.provider === "identity-center") status.region = credential.region;
+      const catalog = parseProfileCatalog(profiles);
+      const selectedArn = catalog?.profiles.some(({ arn }) => credential.profile_arn === arn) ? credential.profile_arn : null;
+      return { name, authFile, status, selectedArn, catalog };
+    } catch (error) {
+      return { name, authFile, error: error instanceof KiroAuthError ? error.message : "The account could not be read." };
+    }
   });
-  const status = credentialStatus(credential, authFile, now);
-  if (!credential || status.disabled || credential.kind === "api-key")
-    return { status, selectedArn: null, catalog: null };
-  validateRoute(credential);
-  if (credential.provider === "identity-center") status.region = credential.region;
-  return { status, selectedArn: credential.profile_arn ?? null, catalog: parseProfileCatalog(row.related) };
 }
 
 function credentialStatus(credential, authFile, now) {
@@ -437,8 +446,8 @@ function credentialStatus(credential, authFile, now) {
 }
 
 /** Non-secret profile catalog that profile listing saved for this store's login. */
-export async function readProfileCatalog({ authFile = authFilePath(), signal } = {}) {
-  return parseProfileCatalog(await readRow(PROFILES, { authFile, signal }));
+export async function readProfileCatalog({ authFile = authFilePath(), account = DEFAULT_ACCOUNT, signal } = {}) {
+  return parseProfileCatalog(readRow(PROFILES, { authFile, account, signal }));
 }
 
 function parseProfileCatalog(raw) {
@@ -470,14 +479,16 @@ function profileCatalogValue(profiles) {
 }
 
 /** Save a listed catalog only while the login that listed it is still the store's active login. */
-export async function saveProfileCatalog(profiles, { authFile = authFilePath(), credential, signal } = {}) {
+export async function saveProfileCatalog(profiles, { authFile = authFilePath(), account = DEFAULT_ACCOUNT, credential, signal } = {}) {
   signal?.throwIfAborted();
+  validateKiroAccount(account);
   const value = profileCatalogValue(profiles);
-  const db = await writableDatabase(authFile);
+  const db = accountStore(authFile, true);
   try {
-    const result = db.prepare(
-      "INSERT INTO credentials (id, value) SELECT ?, ? WHERE EXISTS (SELECT 1 FROM credentials WHERE id = ? AND value = ?) ON CONFLICT(id) DO UPDATE SET value = excluded.value",
-    ).run(PROFILES, value, ACTIVE, JSON.stringify(credential));
+    const result = db.prepare(`INSERT INTO credentials (account, id, value)
+      SELECT ?, ?, ? WHERE EXISTS (SELECT 1 FROM credentials WHERE account = ? AND id = ? AND value = ?)
+      ON CONFLICT(account, id) DO UPDATE SET value = excluded.value`
+    ).run(account, PROFILES, value, account, ACTIVE, JSON.stringify(credential));
     return Number(result.changes) === 1;
   } finally {
     db.close();
@@ -547,28 +558,7 @@ export async function queryKiroProfiles(credential, {
   return { profiles: [...profiles.values()], complete: !failure };
 }
 
-async function resolveProfile(credential, { signal, fetchImpl, retry, profileArn }) {
-  if (profileArn !== undefined) profileArnFor(credential, profileArn);
-  if (credential.profile_arn && (!profileArn || profileArn === credential.profile_arn))
-    return credential;
-  const { profiles, complete } = await queryKiroProfiles(credential, { signal, fetchImpl, retry });
-  if (complete && !profiles.length)
-    throw new KiroAuthError("No Kiro profile is assigned to this login; check your Kiro subscription.");
-  const selected = profileArn ? profiles.find((profile) => profile.arn === profileArn)
-    : complete && profiles.length === 1 ? profiles[0] : undefined;
-  if (!selected) {
-    const error = new KiroAuthError(!complete
-      ? "Kiro profile lookup was incomplete; specify an available profile ARN or try again."
-      : profileArn
-        ? "The requested Kiro profile is not available to this login."
-        : "Multiple Kiro profiles are available; run omp-kiro auth profile --profile <arn> to select one.");
-    Object.defineProperty(error, "profiles", { value: profiles });
-    throw error;
-  }
-  return { ...credential, profile_arn: selected.arn };
-}
-
-function assertExpectedCredential(credential, expected, profileArn) {
+function assertExpectedCredential(credential, expected) {
   if (!expected) return;
   if (credential.kind === "api-key" && expected.kind === "api-key") {
     if (credential.access_token === expected.access_token &&
@@ -577,11 +567,7 @@ function assertExpectedCredential(credential, expected, profileArn) {
     const sameProfile = credential.profile_arn && credential.profile_arn === expected.profile_arn;
     const sameTokens = credential.access_token === expected.access_token &&
       credential.refresh_token === expected.refresh_token;
-    const resolvedSameLogin = !expected.profile_arn && sameTokens &&
-      authIdentity({ ...credential, profile_arn: undefined }) === authIdentity(expected);
-    if ((resolvedSameLogin || authIdentity(credential) === authIdentity(expected)) &&
-        (sameProfile || sameTokens) &&
-        (!profileArn || !expected.profile_arn || profileArn === expected.profile_arn)) return;
+    if ((sameProfile || sameTokens) && authIdentity(credential) === authIdentity(expected)) return;
   }
   throw changedDuringRecovery();
 }
@@ -590,15 +576,8 @@ function changedDuringRecovery() {
   return new KiroAuthError("Kiro login or region changed during recovery; start a new turn.");
 }
 
-function missingOidcIssuer(credential) {
-  return credential.kind === "oidc" && !credential.region;
-}
-
 function needsRefresh(credential, now) {
-  return credential.kind !== "api-key" && (
-    missingOidcIssuer(credential) ||
-    Date.parse(credential.expires_at) <= now() + REFRESH_SKEW_MS
-  );
+  return credential.kind !== "api-key" && Date.parse(credential.expires_at) <= now() + REFRESH_SKEW_MS;
 }
 
 function sqliteBusy(error) {
@@ -607,10 +586,10 @@ function sqliteBusy(error) {
 }
 
 async function refreshUnderLease(initial, {
-  authFile, signal, fetchImpl, now, retry, expectedCredential, profileArn, shouldResolveProfile,
+  authFile, account, signal, fetchImpl, now, retry, expectedCredential,
 }) {
   const owner = randomUUID();
-  const db = await openDatabase(authFile, false);
+  const db = accountStore(authFile, true);
   let held, renewal;
   try {
     db.exec(`PRAGMA busy_timeout = ${LEASE_POLL_MS}; PRAGMA secure_delete = ON`);
@@ -618,29 +597,28 @@ async function refreshUnderLease(initial, {
       THEN COALESCE(CAST(json_extract(credentials.value, '$.expiresAt') AS INTEGER), 0)
       ELSE 0 END`;
     const read = db.prepare(`
-      SELECT value, (SELECT ${expiresAt} FROM credentials WHERE id = ?) AS leaseExpiresAt
-      FROM credentials WHERE id = ?
+      SELECT value, (SELECT ${expiresAt} FROM credentials WHERE account = ? AND id = ?) AS leaseExpiresAt
+      FROM credentials WHERE account = ? AND id = ?
     `);
     // Check the active bytes for INSERT and UPDATE alike. This single write
     // elects one process even when several first see an absent or stale lease.
     const acquire = db.prepare(`
-      INSERT INTO credentials (id, value)
-      SELECT ?, ? WHERE EXISTS (SELECT 1 FROM credentials WHERE id = ? AND value = ?)
-      ON CONFLICT(id) DO UPDATE SET value = excluded.value
+      INSERT INTO credentials (account, id, value)
+      SELECT ?, ?, ? WHERE EXISTS (SELECT 1 FROM credentials WHERE account = ? AND id = ? AND value = ?)
+      ON CONFLICT(account, id) DO UPDATE SET value = excluded.value
       WHERE (${expiresAt}) <= ?
     `);
     let raw, credential;
     for (;;) {
       signal?.throwIfAborted();
       try {
-        const row = read.get(REFRESH_LEASE, ACTIVE);
+        const row = read.get(account, REFRESH_LEASE, account, ACTIVE);
         raw = row?.value ?? null;
-        credential = parseCredential(raw);
-        assertExpectedCredential(credential, expectedCredential, profileArn);
-        if (!missingOidcIssuer(credential)) validateRoute(credential);
+        credential = validateRoute(parseCredential(raw));
+        assertExpectedCredential(credential, expectedCredential);
         // Use a peer's newly rotated token even if it was minted with a
         // lifetime shorter than our usual proactive refresh window.
-        if (!needsRefresh(credential, now) || (!missingOidcIssuer(credential) && raw !== initial.raw &&
+        if (!needsRefresh(credential, now) || (raw !== initial.raw &&
             (credential.access_token !== initial.credential.access_token ||
               credential.refresh_token !== initial.credential.refresh_token) &&
             Date.parse(credential.expires_at) > now())) return { credential, raw };
@@ -649,7 +627,7 @@ async function refreshUnderLease(initial, {
         // deadline allows a waiter to take over instead of timing out.
         if (!(row.leaseExpiresAt > currentTime)) {
           const lease = JSON.stringify({ owner, expiresAt: currentTime + LEASE_MS });
-          if (Number(acquire.run(REFRESH_LEASE, lease, ACTIVE, raw, currentTime).changes) === 1) {
+          if (Number(acquire.run(account, REFRESH_LEASE, lease, account, ACTIVE, raw, currentTime).changes) === 1) {
             held = lease;
             break;
           }
@@ -669,15 +647,15 @@ async function refreshUnderLease(initial, {
     const lostLease = new AbortController();
     const refreshSignal = signal ? AbortSignal.any([signal, lostLease.signal]) : lostLease.signal;
     const updateIfOwned = db.prepare(`
-      UPDATE credentials SET value = ? WHERE id = ? AND value = ?
-        AND EXISTS (SELECT 1 FROM credentials WHERE id = ? AND value = ?)
+      UPDATE credentials SET value = ? WHERE account = ? AND id = ? AND value = ?
+        AND EXISTS (SELECT 1 FROM credentials WHERE account = ? AND id = ? AND value = ?)
     `);
     // The 30s lease expires after a crash. While its owner is alive, renew it
     // through safe transport backoff without changing existing retry budgets.
     renewal = setInterval(() => {
       const next = JSON.stringify({ owner, expiresAt: Date.now() + LEASE_MS });
       try {
-        if (Number(updateIfOwned.run(next, REFRESH_LEASE, held, ACTIVE, raw).changes) === 1) held = next;
+        if (Number(updateIfOwned.run(next, account, REFRESH_LEASE, held, account, ACTIVE, raw).changes) === 1) held = next;
         else lostLease.abort(changedCredential());
       } catch (error) {
         if (!sqliteBusy(error)) lostLease.abort(error);
@@ -692,8 +670,9 @@ async function refreshUnderLease(initial, {
       const refreshed = await update({ credential, signal: refreshSignal, fetchImpl, now, retry });
       if (credential.profile_arn && refreshed.profile_arn && credential.profile_arn !== refreshed.profile_arn)
         throw new KiroAuthError("Kiro account profile changed during refresh; sign in again explicitly.");
-      updated = validateRoute({ ...credential, ...refreshed });
-      if (!shouldResolveProfile && !credential.profile_arn) delete updated.profile_arn;
+      updated = { ...credential, ...refreshed };
+      if (!credential.profile_arn) delete updated.profile_arn;
+      validateRoute(updated);
     } catch (error) {
       signal?.throwIfAborted();
       lostLease.signal.throwIfAborted();
@@ -706,14 +685,15 @@ async function refreshUnderLease(initial, {
     // the exact lease, so late owners cannot overwrite a newer login or grant.
     db.exec("PRAGMA busy_timeout = 5000");
     const value = JSON.stringify(updated);
-    const result = updateIfOwned.run(value, ACTIVE, raw, REFRESH_LEASE, held);
+    const result = updateIfOwned.run(value, account, ACTIVE, raw, account, REFRESH_LEASE, held);
     if (Number(result.changes) !== 1) throw changedCredential();
     if (updated.disabled) throw disabledCredential();
     return { credential: updated, raw: value };
   } finally {
     clearInterval(renewal);
     try {
-      if (held) db.prepare("DELETE FROM credentials WHERE id = ? AND value = ?").run(REFRESH_LEASE, held);
+      if (held) db.prepare("DELETE FROM credentials WHERE account = ? AND id = ? AND value = ?")
+        .run(account, REFRESH_LEASE, held);
     } catch {
       // Cleanup cannot invalidate a committed refresh or replace its error.
       // The ownership fence and expiry bound any lease left behind.
@@ -723,83 +703,75 @@ async function refreshUnderLease(initial, {
   }
 }
 
-export async function loadKiroAuth({
-  signal,
-  fetchImpl = defaultFetch,
-  authFile = authFilePath(),
-  useEnv = authFile === authFilePath(),
-  env = process.env,
-  now = Date.now,
-  retry,
-  expectedCredential,
-  profileArn,
-  resolveProfile: shouldResolveProfile = true,
-} = {}) {
-  signal?.throwIfAborted();
-  const fromEnv = envCredential(useEnv, env);
-  const raw = fromEnv ? null : await readAuthSnapshot({ authFile, signal });
-  const credential = fromEnv ?? parseCredential(raw);
-  assertExpectedCredential(credential, expectedCredential, profileArn);
+/** Metadata operations may load a login without selecting any service profile. */
+export function loadKiroAuth(options) {
+  return loadCredential(options);
+}
+
+/** Direct operations require an explicit, still-assigned selection. */
+export function loadKiroServiceAuth(options) {
+  return loadCredential(options, { useSelection: true });
+}
+
+function serviceCredential(credential, route, profiles) {
+  if (!route) return credential;
   if (credential.kind === "api-key") {
-    if (profileArn !== undefined) throw new KiroAuthError("Kiro API keys do not use profiles.");
+    if (route.profileArn !== undefined) throw changedDuringRecovery();
+    return credential;
+  }
+  const profileArn = route.useSelection ? credential.profile_arn : route.profileArn;
+  if (!route.useSelection && !profileArn) throw changedDuringRecovery();
+  if (!ownsModelRoute(credential, profileArn, profiles))
+    throw new KiroAuthError("Kiro profile is not assigned or listed. Refresh profiles and select a model.", "profile_unavailable");
+  return profileArn === credential.profile_arn ? credential : { ...credential, profile_arn: profileArn };
+}
+
+async function loadCredential(options = {}, route) {
+  const {
+    signal, fetchImpl = defaultFetch, authFile = authFilePath(), account = DEFAULT_ACCOUNT,
+    useEnv = authFile === authFilePath(), env = process.env, now = Date.now, retry, expectedCredential,
+  } = options;
+  signal?.throwIfAborted();
+  const fromEnv = envCredential(account, useEnv, env);
+  const row = fromEnv ? null : readRow(ACTIVE, { authFile, account, signal }, route ? PROFILES : undefined);
+  const raw = route ? row?.value ?? null : row;
+  const credential = fromEnv ?? validateRoute(parseCredential(raw));
+  const selected = serviceCredential(credential, route, row?.related);
+  assertExpectedCredential(selected, expectedCredential);
+  if (credential.kind === "api-key") {
     const source = apiKeySources.get(expectedCredential);
     if (source && (source.raw !== raw || source.region !== credential.region))
       throw changedDuringRecovery();
-    // The endpoint of an unchanged key without a configured region was
-    // already verified at the start of the request. Do not probe on retries.
     const region = credential.region ?? expectedCredential?.region;
     const resolved = region
       ? credential.region ? credential : { ...credential, region }
       : await resolveKiroApiKeyCredential(credential.access_token, { env, signal, fetchImpl });
-    assertExpectedCredential(resolved, expectedCredential, profileArn);
+    assertExpectedCredential(resolved, expectedCredential);
     apiKeySources.set(resolved, { raw, region: credential.region });
     return resolved;
   }
-  // A missing legacy issuer is definitive when refresh is needed. An
-  // explicit but unsupported issuer/ARN must never get as far as a request.
-  if (!missingOidcIssuer(credential)) validateRoute(credential);
-  if (profileArn !== undefined) profileArnFor(credential, profileArn);
-  if (!needsRefresh(credential, now) && (!shouldResolveProfile ||
-    (credential.profile_arn && (!profileArn || credential.profile_arn === profileArn)))) return credential;
-  const inFlight = refreshing.get(authFile);
+  if (!needsRefresh(credential, now)) return selected;
+  const key = `${account}:${storePath(authFile)}`;
+  const inFlight = refreshing.get(key);
   if (inFlight) {
     if (signal) await abortableRequest(() => inFlight, signal);
     else await inFlight;
-    return loadKiroAuth({
-      signal, fetchImpl, authFile, useEnv, env, now, retry, expectedCredential, profileArn,
-      resolveProfile: shouldResolveProfile,
-    });
+    return loadCredential(options, route);
   }
-  const prepare = async () => {
-    const { credential: updated, raw: expectedRaw } = needsRefresh(credential, now)
-      ? await refreshUnderLease({ raw, credential }, {
-        authFile, signal, fetchImpl, now, retry, expectedCredential, profileArn, shouldResolveProfile,
-      })
-      : { credential, raw };
-    if (updated.kind === "api-key") {
-      if (profileArn !== undefined) throw new KiroAuthError("Kiro API keys do not use profiles.");
-      return updated;
-    }
-    const resolved = shouldResolveProfile
-      ? await resolveProfile(updated, { signal, fetchImpl, retry, profileArn })
-      : updated;
-    if (resolved !== updated) {
-      try {
-        await saveKiroAuth(resolved, { authFile, expectedRaw, signal });
-      } catch (error) {
-        // Another process may have committed this identical profile resolution.
-        if (error.code !== "credential_changed" ||
-            await readAuthSnapshot({ authFile, signal }) !== JSON.stringify(resolved)) throw error;
-      }
-    }
-    return resolved;
-  };
-  const pending = prepare();
-  refreshing.set(authFile, pending);
+  const pending = refreshUnderLease({ raw, credential }, {
+    authFile, account, signal, fetchImpl, now, retry, expectedCredential: expectedCredential && credential,
+  });
+  refreshing.set(key, pending);
   try {
-    return await pending;
+    const updated = await pending;
+    if (!route) return updated.credential;
+    const latest = readRow(ACTIVE, { authFile, account, signal }, PROFILES);
+    if (latest?.value !== updated.raw) throw changedCredential();
+    const result = serviceCredential(updated.credential, route, latest.related);
+    if (authIdentity(result) !== authIdentity(selected)) throw changedDuringRecovery();
+    return result;
   } finally {
-    if (refreshing.get(authFile) === pending) refreshing.delete(authFile);
+    if (refreshing.get(key) === pending) refreshing.delete(key);
   }
 }
 
@@ -813,13 +785,13 @@ function authIdentity(auth) {
 
 /** Refresh before a replay-safe HTTP attempt without silently changing identity. */
 export async function refreshExpiredKiroAuth(credential, {
-  signal, fetchImpl, authFile, retry, authProvider = loadKiroAuth, now = Date.now,
+  signal, fetchImpl, authFile, account, retry, authProvider = loadKiroServiceAuth, now = Date.now,
 } = {}) {
   if (credential.disabled) throw disabledCredential();
   if (credential.kind !== "api-key" &&
       !(Date.parse(credential.expires_at) <= now() + REFRESH_SKEW_MS)) return credential;
   const refreshed = await authProvider({
-    signal, fetchImpl, authFile, retry, now, expectedCredential: credential,
+    signal, fetchImpl, authFile, account, retry, now, expectedCredential: credential,
   });
   if (refreshed.disabled) throw disabledCredential();
   if (authIdentity(credential) !== authIdentity(refreshed))
@@ -831,31 +803,20 @@ export async function refreshExpiredKiroAuth(credential, {
  * Auth for a fixed profile, or for an API-key selection when no ARN is given.
  * OAuth rotation may persist new tokens, but not the pinned profile selection.
  */
-export function pinnedKiroAuth({ authFile, profileArn, useEnv }) {
-  return async ({ expectedCredential, ...options } = {}) => {
-    const selected = { ...options, authFile, useEnv, resolveProfile: false };
-    if (profileArn === undefined) {
-      if (expectedCredential) return loadKiroAuth({ ...selected, expectedCredential });
-      const current = await readKiroAuth(selected);
-      if (current.kind !== "api-key") throw changedDuringRecovery();
-      return loadKiroAuth({ ...selected, expectedCredential: current });
-    }
-    const credential = await loadKiroAuth({ ...selected, profileArn });
-    const pinned = { ...credential, profile_arn: profileArn };
-    if (expectedCredential && authIdentity(pinned) !== authIdentity(expectedCredential))
-      throw changedDuringRecovery();
-    return pinned;
-  };
+export function pinnedKiroAuth({ authFile, account = DEFAULT_ACCOUNT, profileArn, useEnv }) {
+  const route = { profileArn };
+  return (options) => loadCredential({ ...options, authFile, account, useEnv }, route);
 }
 
 export async function importCliAuth({
   databasePath = join(homedir(), ".local", "share", "kiro-cli", "data.sqlite3"),
   authFile = authFilePath(),
+  account = DEFAULT_ACCOUNT,
   signal,
 } = {}) {
   signal?.throwIfAborted();
-  const expectedRaw = await readAuthSnapshot({ authFile, signal });
-  const db = await openDatabase(databasePath, true);
+  const expectedRaw = await readAuthSnapshot({ authFile, account, signal });
+  const db = openDatabase(databasePath, true);
   let raw;
   try {
     raw = db.prepare("SELECT value FROM auth_kv WHERE key = ?").get("kirocli:social:token")?.value;
@@ -873,5 +834,6 @@ export async function importCliAuth({
     throw new KiroAuthError("Invalid CLI social login record; use omp-kiro login instead.");
   }
   const credential = validateCredential({ ...source, kind: "social" });
-  return saveKiroAuth(credential, { authFile, expectedRaw, signal, replacesLogin: true });
+  delete credential.profile_arn;
+  return saveKiroAuth(credential, { authFile, account, expectedRaw, signal, replacesLogin: true });
 }

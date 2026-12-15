@@ -1,5 +1,5 @@
-import { DEFAULT_ACCOUNT, kiroAccountAuthFile, listKiroAccounts } from "./accounts.mjs";
-import { authFilePath, queryKiroProfiles, readAuthSnapshot, saveKiroAuth } from "./auth.mjs";
+import { DEFAULT_ACCOUNT, isKiroAccountName } from "./accounts.mjs";
+import { authFilePath, listKiroAccounts, queryKiroProfiles, readAuthSnapshot, saveKiroAuth } from "./auth.mjs";
 import { abortableRequest } from "./network.mjs";
 import { loginDevice, normalizeKiroOidcStartUrl, OidcLoginError } from "./oidc-login.mjs";
 import { loginSocial, SocialLoginError } from "./social-login.mjs";
@@ -76,17 +76,13 @@ export async function loginKiroAccount({
     throw new KiroLoginError("Kiro sign-in requires interactive consent and verification.");
   if (![...providers.values()].includes(provider))
     throw new KiroLoginError("Choose AWS Builder ID, AWS IAM Identity Center, Google or GitHub.");
-  let targetFile;
-  try {
-    targetFile = kiroAccountAuthFile(account, { authFile });
-  } catch {
+  if (!isKiroAccountName(account))
     throw new KiroLoginError(failureLabels.get("invalid_account"), "invalid_account");
-  }
   const needsPortal = provider === "identity-center";
   if (needsPortal) startUrl = normalizeKiroOidcStartUrl(startUrl, region);
   const timeout = AbortSignal.timeout(TIMEOUT_MS);
   signal = signal ? AbortSignal.any([signal, timeout]) : timeout;
-  const expectedRaw = await readAuthSnapshot({ authFile: targetFile, signal });
+  const expectedRaw = await readAuthSnapshot({ authFile, account, signal });
   if (await abortableRequest(() => confirm({ account, replacing: expectedRaw !== null }, signal), signal) !== true)
     throw cancelled();
 
@@ -106,7 +102,7 @@ export async function loginKiroAccount({
     if (await abortableRequest(() => onVerification({ verificationUri: url.href, userCode, expiresAt }, verificationSignal), verificationSignal) !== true)
       throw cancelled();
   };
-  let credential = provider === "google" || provider === "github"
+  const credential = provider === "google" || provider === "github"
     ? await loginSocial({ provider, mode: "device", signal, onInstructions: showCode })
     : await loginDevice({ provider, startUrl: needsPortal ? startUrl : undefined,
         region: needsPortal ? region : "us-east-1", signal, onVerification: showCode });
@@ -120,24 +116,22 @@ export async function loginKiroAccount({
   }
   const complete = listed?.complete === true;
   const profiles = listed?.profiles ?? [];
-  let profileCount = Number(Boolean(credential.profile_arn));
+  let profileCount = 0;
+  delete credential.profile_arn;
   if (complete) {
     const regions = kiroProfileRegions(credential);
     const routableProfiles = profiles.filter(({ region }) => regions.includes(region));
     profileCount = routableProfiles.length;
-    let selectedArn = routableProfiles.find(({ arn }) => arn === credential.profile_arn)?.arn ??
-      (routableProfiles.length === 1 ? routableProfiles[0].arn : null);
     if (routableProfiles.length > 1 && selectProfile) {
-      selectedArn = await abortableRequest(() => selectProfile({ profiles: routableProfiles, selectedArn }, signal), signal);
+      const selectedArn = await abortableRequest(() => selectProfile({ profiles: routableProfiles }, signal), signal);
       if (selectedArn === undefined) throw cancelled();
       if (selectedArn !== null && !routableProfiles.some(({ arn }) => arn === selectedArn))
         throw new KiroLoginError("The selected Kiro profile is not assigned to this account.");
+      if (selectedArn) credential.profile_arn = selectedArn;
     }
-    const { profile_arn: _profile, ...login } = credential;
-    credential = selectedArn ? { ...login, profile_arn: selectedArn } : login;
   }
   await saveKiroAuth(credential, {
-    authFile: targetFile, expectedRaw, signal, replacesLogin: true,
+    authFile, account, expectedRaw, signal, replacesLogin: true,
     ...(complete ? { profiles } : {}),
   });
   let usageCacheIncomplete = false;
@@ -222,11 +216,11 @@ export async function runKiroLoginCommand(args, ctx, { authFile = authFilePath()
         }
         return approved;
       },
-      async selectProfile({ profiles, selectedArn }, loginSignal) {
+      async selectProfile({ profiles }, loginSignal) {
         endPolling();
         const skip = "No default (keep all assigned profiles available)";
         const choices = profiles.map(({ arn, name }, index) =>
-          `${index + 1}. ${name.replace(/\p{C}/gu, " ").slice(0, 100)} — ${arn}${arn === selectedArn ? " (suggested)" : ""}`);
+          `${index + 1}. ${name.replace(/\p{C}/gu, " ").slice(0, 100)} — ${arn}`);
         const selected = await ui.select("Choose a default profile for this account", [...choices, skip], { signal: loginSignal });
         if (selected === skip) return null;
         return profiles[choices.indexOf(selected)]?.arn;

@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { loadKiroAuth, refreshExpiredKiroAuth } from "./auth.mjs";
+import { loadKiroServiceAuth, refreshExpiredKiroAuth } from "./auth.mjs";
 import { decodeEventStream } from "./eventstream.mjs";
 import { kiroEffortFields, kiroOutputLimit, kiroThinkingConfig } from "./effort.mjs";
 import {
@@ -575,7 +575,7 @@ function continueHttpRequest(prepared, text) {
 
 export function createHttpTransport({
   fetchImpl = defaultFetch,
-  authProvider = loadKiroAuth,
+  authProvider = loadKiroServiceAuth,
   provider,
   route,
   retry,
@@ -882,7 +882,7 @@ export const runHttpTurn = createHttpTransport();
 export async function discoverHttpModels({
   signal,
   fetchImpl = defaultFetch,
-  authProvider = loadKiroAuth,
+  authProvider = loadKiroServiceAuth,
   retry,
 } = {}) {
   let auth = await authProvider({ signal, fetchImpl, retry });

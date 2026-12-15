@@ -7,8 +7,8 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual, parseArgs } from "node:util";
 import { discoverModels } from "./server/bridge.mjs";
-import { discoverHttpModels } from "./server/http.mjs";
-import { authFilePath, loadKiroAuth } from "./server/auth.mjs";
+import { refreshManagedKiroCatalog } from "./server/catalog-refresh.mjs";
+import { authFilePath, KiroAuthError } from "./server/auth.mjs";
 import { kiroThinkingConfig } from "./server/effort.mjs";
 
 const packageDir = dirname(fileURLToPath(import.meta.url));
@@ -37,10 +37,10 @@ async function readConfig(path) {
 }
 
 function profileModel(model, provider, previous) {
-  const row = previous ?? { id: `${provider}/${model.id}`, label: model.name };
+  const row = previous ?? { id: `${model.provider ?? provider}/${model.id}`, label: model.name };
   if (provider !== "kiro-http") return row;
   const { thinkingOptions: _options, defaultThinkingOptionId: _default, ...fields } = row;
-  const thinking = kiroThinkingConfig(model.additionalModelRequestFieldsSchema);
+  const thinking = model.thinking ?? kiroThinkingConfig(model.additionalModelRequestFieldsSchema);
   if (!thinking) return fields;
   const levels = ["auto", ...(thinking.requiresEffort ? [] : ["off"]), ...thinking.efforts];
   const defaultLevel = levels.includes(row.defaultThinkingOptionId)
@@ -73,7 +73,9 @@ function prepareProfile({ existingValue, profileId, command, profileEnv, catalog
     );
   }
   for (const [key, value] of Object.entries(profileEnv)) {
-    if (existingEnv[key] !== undefined && existingEnv[key] !== value) {
+    if (existingEnv[key] !== undefined && existingEnv[key] !== value &&
+        !(provider === "kiro-http" && key === "OMP_KIRO_AUTH_FILE" && existingEnv[key] &&
+          authFilePath(existingEnv[key]) === value)) {
       throw new Error(
         `Provider ${profileId} already has a different ${key}. Choose another --profile or use its existing environment.`,
       );
@@ -84,7 +86,7 @@ function prepareProfile({ existingValue, profileId, command, profileEnv, catalog
   }
   const models = [...(existing.models ?? [])];
   for (const model of catalog) {
-    const id = `${provider}/${model.id}`;
+    const id = `${model.provider ?? provider}/${model.id}`;
     const index = models.findIndex((entry) => entry.id === id);
     const row = profileModel(model, provider, index < 0 ? undefined : models[index]);
     if (index < 0) models.push(row);
@@ -223,9 +225,10 @@ No daemon reload or restart is sent.`);
   // Validate conflicts before discovery can refresh credentials or invoke Kiro.
   prepare([]);
   const catalog = transport === "http"
-    ? await discoverHttpModels({ authProvider: (options) => loadKiroAuth({ ...options, authFile }) })
+    ? (await refreshManagedKiroCatalog({ authFile })).providers.flatMap(({ provider, models }) =>
+      models.map((model) => ({ ...model, provider })))
     : await discoverModels();
-  if (!catalog.length) throw new Error("Kiro returned an empty model catalog; no configuration was changed.");
+  if (!catalog.length) throw new KiroAuthError("No Kiro models are available. Check your login and profiles; no configuration was changed.");
   const profile = prepare(catalog);
   const installed = spawnSync(ompCommand, ["install", packageDir], {
     env: { ...env, ...profileEnv }, stdio: "inherit",
@@ -240,7 +243,7 @@ No daemon reload or restart is sent.`);
   console.log(`Reload configuration without restarting: paseo daemon reload --home ${JSON.stringify(dirname(configPath))}`);
   console.log("Setup did not reload or restart a daemon.");
   console.log(`Registered ${profileId} (${profile.label}) in ${configPath}.`);
-  console.log(`Models: ${catalog.map((model) => `${provider}/${model.id}`).join(", ")}`);
+  console.log(`Models: ${catalog.map((model) => `${model.provider ?? provider}/${model.id}`).join(", ")}`);
   console.log(`Standalone: ${transport === "http" ? `OMP_KIRO_TRANSPORT=http OMP_KIRO_AUTH_FILE=${JSON.stringify(authFile)} ` : ""}${JSON.stringify(ompCommand)} --model ${JSON.stringify(`${provider}/${catalog[0].id}`)}`);
   console.log("Use the same OMP environment for standalone sessions. Keep this checkout in place: OMP links the local package.");
   if (profile.enabled === false) console.log("The existing OMP profile remains disabled; enable it explicitly to show it in Passession.");

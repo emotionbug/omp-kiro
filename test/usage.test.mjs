@@ -428,6 +428,7 @@ for (const [name, credential, code] of [
   ["disabled", { ...auth, disabled: "invalid_grant" }, "AUTH_DISABLED"],
   ["missing expiry", { ...auth, expires_at: undefined }, "AUTH_INVALID"],
   ["missing token", { ...auth, access_token: "" }, "AUTH_INVALID"],
+  ["missing profile", { ...auth, profile_arn: undefined }, "UNSUPPORTED_REGION"],
   [
     "unsupported profile region",
     { ...auth, profile_arn: "arn:aws:codewhisperer:ap-northeast-2:123456789012:profile/fixture" },
@@ -513,7 +514,7 @@ test("deadline bounds auth, network and response decoding independently", async 
 
 test("explicit managed auth store is used without changing environment or valid storage", async () => {
   const directory = await mkdtemp(join(tmpdir(), "omp-kiro-usage-"));
-  const authFile = join(directory, "auth.sqlite3");
+  const authFile = join(directory, "accounts.sqlite3");
   const originalEnv = process.env.OMP_KIRO_AUTH_FILE;
   try {
     await saveKiroAuth(
@@ -523,7 +524,7 @@ test("explicit managed auth store is used without changing environment or valid 
         kind: "social",
         provider: "github",
       },
-      { authFile },
+      { authFile, replacesLogin: true, profiles: [{ arn: auth.profile_arn, name: "Private" }] },
     );
     const before = await readFile(authFile);
     const report = await fetchKiroUsage({

@@ -51,7 +51,7 @@ test("query commands reject action-only names and invalid arguments", async () =
 test("HTTP status reads the explicit managed store without exposing credentials or auto-login", async (t) => {
   const directory = await mkdtemp(join(tmpdir(), "omp-kiro-commands-"));
   t.after(() => rm(directory, { recursive: true, force: true }));
-  const authFile = join(directory, "auth.sqlite3");
+  const authFile = join(directory, "accounts.sqlite3");
   const signedOut = await executeKiroQuery("kiro-status", "", { transport: "http", authFile });
   assert.match(signedOut.text, /signed out/);
   assert.match(signedOut.text, /omp-kiro login/);
@@ -72,7 +72,7 @@ test("HTTP status reads the explicit managed store without exposing credentials 
 });
 
 test("HTTP model catalog uses configured auth provider and filters IDs and names", async (t) => {
-  const authProvider = async () => ({ access_token: "catalog-secret" });
+  const authProvider = async () => ({ access_token: "catalog-secret", profile_arn: loginProfile });
   const requests = [];
   t.mock.method(globalThis, "fetch", async (url, options) => {
     requests.push({ url, options });
@@ -270,16 +270,14 @@ test("HTTP catalog loads the explicitly selected store without changing environm
       provider: "github",
       access_token: "chosen-store-secret",
       expires_at: "2099-01-01T00:00:00Z",
+      profile_arn: loginProfile,
     },
-    { authFile },
+    { authFile, replacesLogin: true, profiles: [{ arn: loginProfile, name: "Chosen" }] },
   );
   const before = process.env.OMP_KIRO_AUTH_FILE;
   t.mock.method(globalThis, "fetch", async (_url, options) => {
     assert.equal(options.headers.authorization, "Bearer chosen-store-secret");
-    if (options.headers["x-amz-target"] === "AmazonCodeWhispererService.ListAvailableProfiles")
-      return Response.json({
-        profiles: [{ arn: "arn:aws:codewhisperer:us-east-1:123456789012:profile/chosen" }],
-      });
+    assert.equal(JSON.parse(options.body).profileArn, loginProfile);
     return Response.json({ models: [{ modelId: "chosen-id", modelName: "Chosen model" }] });
   });
   const result = await executeKiroQuery("kiro-models", "", { transport: "http", authFile });
@@ -301,8 +299,8 @@ const loginProfile = "arn:aws:codewhisperer:us-east-1:123456789012:profile/assig
 async function loginCommand(t, { provider = "Google", onConsent, onCode, onWaiting, onLogin } = {}) {
   const directory = await mkdtemp(join(tmpdir(), "omp-kiro-login-command-"));
   t.after(() => rm(directory, { recursive: true, force: true }));
-  const authFile = join(directory, "auth.sqlite3");
-  const workFile = join(directory, "accounts", "work.sqlite3");
+  const authFile = join(directory, "accounts.sqlite3");
+  const work = { authFile, account: "work" };
   const h = host();
   const uiLog = [];
   h.ctx.hasUI = true;
@@ -334,7 +332,7 @@ async function loginCommand(t, { provider = "Google", onConsent, onCode, onWaiti
     notify(message) { uiLog.push({ message }); },
   };
   registerKiroCommands(h.pi, { authFile, services: { onLogin } });
-  return { ...h, authFile, workFile, uiLog, run: (args = "") => h.commands.get("kiro-login").handler(args, h.ctx) };
+  return { ...h, authFile, work, uiLog, run: (args = "") => h.commands.get("kiro-login").handler(args, h.ctx) };
 }
 
 test("model-free HTTP sign-in uses only native device dialogs and atomically commits the named store", async (t) => {
@@ -347,8 +345,8 @@ test("model-free HTTP sign-in uses only native device dialogs and atomically com
     assert.equal(account, "work");
     assert.equal(registry, h.ctx.modelRegistry);
     assert.equal(signal.aborted, false);
-    assert.equal(JSON.parse(await readAuthSnapshot({ authFile: h.workFile })).access_token, "access-token-never-show");
-    assert.equal((await readProfileCatalog({ authFile: h.workFile })).profiles[0].arn, loginProfile);
+    assert.equal(JSON.parse(await readAuthSnapshot(h.work)).access_token, "access-token-never-show");
+    assert.equal((await readProfileCatalog(h.work)).profiles[0].arn, loginProfile);
     refreshed = true;
   } });
   const paths = [];
@@ -390,11 +388,11 @@ test("declined consent, unexpected arguments and cancellation do not write crede
   assert.doesNotMatch(JSON.stringify(refusal.uiLog), /misplaced-secret/);
   await refusal.run();
   assert.equal(calls, 0);
-  assert.equal(await readAuthSnapshot({ authFile: refusal.workFile }), null);
+  assert.equal(await readAuthSnapshot(refusal.work), null);
   const cancelled = await loginCommand(t, { onWaiting: () => "Cancel sign-in" });
   await cancelled.run();
   assert.equal(calls, 1);
-  assert.equal(await readAuthSnapshot({ authFile: cancelled.workFile }), null);
+  assert.equal(await readAuthSnapshot(cancelled.work), null);
   assert.match(cancelled.uiLog.at(-1).message, /cancelled/);
 });
 
@@ -410,14 +408,14 @@ test("session shutdown aborts an open verification dialog, even if a host does n
   h.events.get("session_shutdown")();
   await login;
   assert.equal(signal.aborted, true);
-  assert.equal(await readAuthSnapshot({ authFile: h.workFile }), null);
+  assert.equal(await readAuthSnapshot(h.work), null);
 });
 
 test("Identity Center uses the AWS device flow, and a concurrent replacement wins the credential commit", async (t) => {
   const h = await loginCommand(t, { provider: "AWS IAM Identity Center", async onCode() {
     await saveKiroAuth({
       kind: "social", provider: "google", access_token: "other-login", expires_at: "2999-01-01T00:00:00Z",
-    }, { authFile: h.workFile, replacesLogin: true });
+    }, { ...h.work, replacesLogin: true });
     return true;
   } });
   const paths = [];
@@ -444,8 +442,8 @@ test("Identity Center uses the AWS device flow, and a concurrent replacement win
   assert.deepEqual(paths, ["/client/register", "/device_authorization", "/token", "/", "/"]);
   assert.match(h.uiLog[1].message, /start\/#\/device/);
   assert.match(h.uiLog.at(-1).message, /newer login or logout was preserved/i);
-  assert.equal(JSON.parse(await readAuthSnapshot({ authFile: h.workFile })).access_token, "other-login");
-  assert.equal(await readProfileCatalog({ authFile: h.workFile }), null);
+  assert.equal(JSON.parse(await readAuthSnapshot(h.work)).access_token, "other-login");
+  assert.equal(await readProfileCatalog(h.work), null);
 });
 
 test("an expired device dialog is closed and cannot commit or start polling", async (t) => {
@@ -457,6 +455,6 @@ test("an expired device dialog is closed and cannot commit or start polling", as
   });
   await h.run();
   assert.equal(calls, 1);
-  assert.equal(await readAuthSnapshot({ authFile: h.workFile }), null);
+  assert.equal(await readAuthSnapshot(h.work), null);
   assert.match(h.uiLog.at(-1).message, /timed out/);
 });

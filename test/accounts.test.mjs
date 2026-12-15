@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, rm } from "node:fs/promises";
 import { register } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -9,6 +9,7 @@ import { promisify } from "node:util";
 import { test } from "node:test";
 import { z } from "zod";
 import {
+  listKiroAccounts,
   logoutKiroAuth,
   pinnedKiroAuth,
   readAuthSnapshot,
@@ -18,13 +19,10 @@ import {
   saveProfileCatalog,
 } from "../server/auth.mjs";
 import {
-  kiroAccountAuthFile,
   kiroTargetProvider,
   kiroAccountTargets,
-  listKiroAccounts,
-  pinnedKiroTargets,
+  validateKiroAccount,
 } from "../server/accounts.mjs";
-import { kiroCatalogAccountId } from "../server/model-catalog.mjs";
 import { listKiroProfiles } from "../server/profiles.mjs";
 import { crc32 } from "../server/eventstream.mjs";
 
@@ -74,16 +72,15 @@ const workLogin = {
 async function stores(t) {
   const root = await mkdtemp(join(tmpdir(), "kiro-accounts-"));
   t.after(() => rm(root, { recursive: true, force: true }));
-  const authFile = join(root, "auth.sqlite3");
-  const workFile = kiroAccountAuthFile("work", { authFile });
-  await saveKiroAuth(defaultLogin, { authFile });
-  await saveKiroAuth(workLogin, { authFile: workFile });
+  const authFile = join(root, "accounts.sqlite3");
+  await saveKiroAuth(defaultLogin, { authFile, replacesLogin: true, profiles: [{ arn: DEFAULT_ARN, name: "Home" }] });
+  await saveKiroAuth(workLogin, { authFile, account: "work" });
   await saveProfileCatalog([
     { arn: PERSONAL_ARN, name: "Personal" },
     { arn: TEAM_ARN, name: "Team: EU/1" },
     { arn: TOKYO_ARN, name: "Unsupported region" },
-  ], { authFile: workFile, credential: workLogin });
-  return { root, authFile, workFile };
+  ], { authFile, account: "work", credential: workLogin });
+  return { authFile };
 }
 
 function setEnv(t, name, value) {
@@ -136,71 +133,63 @@ function frame(content) {
   return bytes;
 }
 
-test("account profiles get stable providers, and pinning starts only when there is a choice", async (t) => {
+test("only listed profiles get stable providers, even for one default profile", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "kiro-accounts-"));
   t.after(() => rm(root, { recursive: true, force: true }));
-  const authFile = join(root, "auth.sqlite3");
+  const authFile = join(root, "accounts.sqlite3");
   await saveKiroAuth(defaultLogin, { authFile });
+  assert.deepEqual(kiroAccountTargets(await listKiroAccounts({ authFile })).targets, []);
+  await assert.rejects(pinnedKiroAuth({ authFile, profileArn: DEFAULT_ARN })(), { code: "profile_unavailable" });
+  await saveProfileCatalog([{ arn: DEFAULT_ARN, name: "Home" }], { authFile, credential: defaultLogin });
   const { targets: alone } = kiroAccountTargets(await listKiroAccounts({ authFile }));
-  // Without a listed catalog the saved selection is the account's one target.
-  assert.deepEqual(alone.map(({ provider, label, name }) => ({ provider, label, name })), [
-    { provider: "kiro-default-default0001", label: "default", name: null },
-  ]);
-  assert.deepEqual(pinnedKiroTargets(alone), [], "a lone default profile stays kiro-http only");
-
-  const workFile = kiroAccountAuthFile("work", { authFile });
-  assert.equal(workFile, join(root, "accounts", "work.sqlite3"));
-  await saveKiroAuth(workLogin, { authFile: workFile });
+  assert.deepEqual(alone.map(({ provider }) => provider), ["kiro-default-default0001"]);
+  await saveKiroAuth(workLogin, { authFile, account: "work" });
   assert.equal(await saveProfileCatalog([{ arn: PERSONAL_ARN, name: "x" }], {
-    authFile: workFile, credential: { ...workLogin, access_token: "another-login" },
+    authFile, account: "work", credential: { ...workLogin, access_token: "another-login" },
   }), false, "a catalog listed by another login is not saved");
   await saveProfileCatalog([
     { arn: TEAM_ARN, name: "Team: EU/1" },
     { arn: PERSONAL_ARN, name: "Personal" },
     { arn: TOKYO_ARN, name: "Unsupported region" },
-  ], { authFile: workFile, credential: workLogin });
-  // Stray or reserved names never become accounts.
-  for (const name of ["Uppercase.sqlite3", "default.sqlite3", "http.sqlite3", "notes.txt"])
-    await writeFile(join(root, "accounts", name), "", { flag: "wx" });
-  await mkdir(join(root, "accounts", "folder.sqlite3"));
-
+  ], { authFile, account: "work", credential: workLogin });
   const accounts = await listKiroAccounts({ authFile });
   assert.deepEqual(accounts.map(({ name }) => name), ["default", "work"]);
   const { targets } = kiroAccountTargets(accounts);
   assert.deepEqual(targets.map(({ provider, label, arn }) => ({ provider, label, arn })), [
-    { provider: "kiro-default-default0001", label: "default", arn: DEFAULT_ARN },
+    { provider: "kiro-default-default0001", label: "default · Home", arn: DEFAULT_ARN },
     { provider: "kiro-work-team02", label: "work · Team EU 1", arn: TEAM_ARN },
     { provider: "kiro-work-personal01", label: "work · Personal", arn: PERSONAL_ARN },
   ]);
-  assert.deepEqual(pinnedKiroTargets(targets), targets);
   assert.equal(kiroTargetProvider("work", PERSONAL_ARN), "kiro-work-personal01");
   for (const name of ["Work", "http", "cli", "-work", "work-", "a".repeat(33)])
-    assert.throws(() => kiroAccountAuthFile(name, { authFile }), /Account names/);
-  assert.equal(kiroAccountAuthFile("default", { authFile }), authFile);
+    assert.throws(() => validateKiroAccount(name), /Account names/);
 });
 
 test("listing saves the catalog; logout and a replacing login clear it", async (t) => {
-  const { workFile } = await stores(t);
+  const { authFile } = await stores(t);
   t.mock.method(globalThis, "fetch", async (_url, init) => {
     assert.equal(init.headers.authorization, "Bearer work-access");
     return Response.json({ profiles: [{ arn: PERSONAL_ARN, profileName: "Renamed" }] });
   });
-  await listKiroProfiles({ authFile: workFile });
-  assert.deepEqual((await readProfileCatalog({ authFile: workFile })).profiles, [
+  await listKiroProfiles({ authFile, account: "work" });
+  assert.deepEqual((await readProfileCatalog({ authFile, account: "work" })).profiles, [
     { arn: PERSONAL_ARN, name: "Renamed", region: "us-east-1", accountId: "123456789012" },
   ]);
-  await saveKiroAuth({ ...workLogin, access_token: "next-login" }, { authFile: workFile, replacesLogin: true });
-  assert.equal(await readProfileCatalog({ authFile: workFile }), null);
+  await saveKiroAuth({ ...workLogin, access_token: "next-login" }, { authFile, account: "work", replacesLogin: true });
+  assert.equal(await readProfileCatalog({ authFile, account: "work" }), null);
   await saveProfileCatalog([{ arn: PERSONAL_ARN, name: "Personal" }], {
-    authFile: workFile, credential: { ...workLogin, access_token: "next-login" },
+    authFile, account: "work", credential: { ...workLogin, access_token: "next-login" },
   });
-  await logoutKiroAuth({ authFile: workFile });
-  assert.equal(await readProfileCatalog({ authFile: workFile }), null);
+  await logoutKiroAuth({ authFile, account: "work" });
+  assert.equal(await readProfileCatalog({ authFile, account: "work" }), null);
 });
 
 test("pinned auth refreshes and persists tokens without changing the saved profile", async (t) => {
   const { authFile } = await stores(t);
   await saveKiroAuth({ ...defaultLogin, expires_at: "2000-01-01T00:00:00Z" }, { authFile });
+  await saveProfileCatalog([{ arn: DEFAULT_ARN, name: "Home" }, { arn: PERSONAL_ARN, name: "Personal" }], {
+    authFile, credential: { ...defaultLogin, expires_at: "2000-01-01T00:00:00Z" },
+  });
   t.mock.method(globalThis, "fetch", async (url) => {
     assert.equal(String(url), "https://prod.us-east-1.auth.desktop.kiro.dev/refreshToken");
     return Response.json({ accessToken: "rotated-access", refreshToken: "rotated-refresh", expiresIn: 3600 });
@@ -308,7 +297,7 @@ test("unqualified model IDs stay on the current pinned provider, even when the I
 });
 
 test("explicit account reconciliation refreshes added and renamed providers in the host model registry", async (t) => {
-  const { authFile, workFile } = await stores(t);
+  const { authFile } = await stores(t);
   setEnv(t, "OMP_KIRO_TRANSPORT", "http");
   setEnv(t, "OMP_KIRO_AUTH_FILE", authFile);
   setEnv(t, "OMP_KIRO_MODEL_CATALOG_FILE", undefined);
@@ -325,7 +314,7 @@ test("explicit account reconciliation refreshes added and renamed providers in t
     { arn: TEAM_ARN, name: "Renamed" },
     { arn: PERSONAL_ARN, name: "Personal" },
     { arn: other, name: "Other" },
-  ], { authFile: workFile, credential: workLogin });
+  ], { authFile, account: "work", credential: workLogin });
   const visible = new Map();
   const refreshed = [];
   const ctx = {
@@ -347,35 +336,30 @@ test("explicit account reconciliation refreshes added and renamed providers in t
   assert.equal(refreshed.length, 2, "unchanged registrations do not refresh again");
 });
 
-test("snapshot startup defers pinned discovery until /kiro-accounts, even if the host drains all callbacks", async (t) => {
-  const { authFile, root } = await stores(t);
-  const path = join(root, "models.json");
-  await writeFile(path, JSON.stringify({
-    version: 1, fetchedAt: "2026-01-01T00:00:00Z", accountId: kiroCatalogAccountId(defaultLogin),
-    models: [{ id: "auto", name: "Offline" }],
-  }));
-  setEnv(t, "OMP_KIRO_TRANSPORT", "http");
+test("automatic discovery repairs an unlisted login without choosing its only profile", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "kiro-repair-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const authFile = join(root, "accounts.sqlite3");
+  await saveKiroAuth(workLogin, { authFile });
   setEnv(t, "OMP_KIRO_AUTH_FILE", authFile);
-  setEnv(t, "OMP_KIRO_MODEL_CATALOG_FILE", path);
+  setEnv(t, "OMP_KIRO_TRANSPORT", "http");
+  setEnv(t, "OMP_KIRO_DISCOVERY", "automatic");
+  setEnv(t, "OMP_KIRO_MODEL_CATALOG_FILE", undefined);
   setEnv(t, "KIRO_API_KEY", undefined);
   const h = host();
-  const fetch = t.mock.method(globalThis, "fetch", async () =>
-    Response.json({ models: [{ modelId: "auto", modelName: "Live" }] }));
+  t.mock.method(globalThis, "fetch", async (_url, request) => {
+    if (request.headers["x-amz-target"].endsWith(".ListAvailableProfiles"))
+      return Response.json({ profiles: [{ arn: PERSONAL_ARN, profileName: "Personal" }] });
+    assert.equal(JSON.parse(request.body).profileArn, PERSONAL_ARN);
+    return Response.json({ models: [{ modelId: "auto", modelName: "Auto" }] });
+  });
   await kiroExtension(h.pi);
-  await Promise.all([...h.providers.values()].map((config) => config.fetchDynamicModels?.()));
-  assert.deepEqual([...h.providers.keys()], ["kiro-http"]);
-  assert.equal(h.providers.get("kiro-http").models[0].name, "Kiro · Offline");
-  assert.equal(fetch.mock.callCount(), 0);
-
-  await h.commands.get("kiro-accounts").handler("", { modelRegistry: {
-    async refreshDiscoverableProviders(ids, strategy) {
-      assert.equal(strategy, "online");
-      assert.deepEqual(ids, ["kiro-default-default0001", "kiro-work-team02", "kiro-work-personal01"]);
-      await Promise.all(ids.map((id) => h.providers.get(id).fetchDynamicModels()));
-    },
-  } });
-  assert.equal(fetch.mock.callCount(), 3);
-  assert.match(h.messages.at(-1).content, /kiro-work-personal01\/…/);
+  assert.deepEqual([...h.providers.keys()], ["kiro-http", "kiro-default-personal01"]);
+  const [model] = await h.providers.get("kiro-default-personal01").fetchDynamicModels();
+  assert.equal(model.name, "Kiro · default · Personal · Auto");
+  assert.equal(JSON.parse(await readAuthSnapshot({ authFile })).profile_arn, undefined);
+  await saveProfileCatalog([], { authFile, credential: workLogin });
+  await assert.rejects(h.providers.get("kiro-default-personal01").fetchDynamicModels(), { code: "profile_unavailable" });
 });
 
 test("pinned HTTP history joins native text and replays signed reasoning only to its own provider", async (t) => {
@@ -413,7 +397,7 @@ test("pinned HTTP history joins native text and replays signed reasoning only to
 });
 
 test("signing an account out removes its providers, and its old models fail without falling back", async (t) => {
-  const { authFile, workFile } = await stores(t);
+  const { authFile } = await stores(t);
   setEnv(t, "OMP_KIRO_TRANSPORT", "http");
   setEnv(t, "OMP_KIRO_AUTH_FILE", authFile);
   setEnv(t, "OMP_KIRO_MODEL_CATALOG_FILE", undefined);
@@ -423,12 +407,11 @@ test("signing an account out removes its providers, and its old models fail with
   const h = host();
   await kiroExtension(h.pi);
   const stale = h.providers.get("kiro-work-personal01");
-  await logoutKiroAuth({ authFile: workFile });
+  await logoutKiroAuth({ authFile, account: "work" });
   await h.commands.get("kiro-accounts").handler("", { isIdle: () => true });
   assert.match(h.messages.at(-1).content, /work — .*\nStatus: signed out/);
-  // The default account alone is no longer a choice, so every pinned provider goes.
-  assert.deepEqual(h.removed, ["kiro-default-default0001", "kiro-work-team02", "kiro-work-personal01"]);
-  assert.deepEqual([...h.providers.keys()], ["kiro-http"]);
+  assert.deepEqual(h.removed, ["kiro-work-team02", "kiro-work-personal01"]);
+  assert.deepEqual([...h.providers.keys()], ["kiro-http", "kiro-default-default0001"]);
   const result = await stale.streamSimple(
     { id: "auto", provider: "kiro-work-personal01", api: "kiro-cli-http" },
     { messages: [{ role: "user", content: "hi" }] },
@@ -469,7 +452,7 @@ test("the accounts command lists every store without printing credentials", asyn
 });
 
 test("all distinct ARNs sharing a provider ID are excluded and reported by both accounts commands", async (t) => {
-  const { authFile, workFile } = await stores(t);
+  const { authFile } = await stores(t);
   setEnv(t, "OMP_KIRO_TRANSPORT", "http");
   setEnv(t, "OMP_KIRO_AUTH_FILE", authFile);
   setEnv(t, "OMP_KIRO_MODEL_CATALOG_FILE", undefined);
@@ -478,7 +461,7 @@ test("all distinct ARNs sharing a provider ID are excluded and reported by both 
   const provider = "kiro-work-team02";
   const profiles = [{ arn: TEAM_ARN, name: "First team" }, { arn: other, name: "Second team" }];
   await saveProfileCatalog([...profiles, profiles[0], { arn: PERSONAL_ARN, name: "Personal" }], {
-    authFile: workFile, credential: workLogin,
+    authFile, account: "work", credential: workLogin,
   });
   const h = host();
   await kiroExtension(h.pi);
@@ -500,7 +483,7 @@ test("all distinct ARNs sharing a provider ID are excluded and reported by both 
 test("environment and stored API keys route their pinned providers, and both are listed", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "kiro-key-accounts-"));
   t.after(() => rm(root, { recursive: true, force: true }));
-  const authFile = join(root, "auth.sqlite3");
+  const authFile = join(root, "accounts.sqlite3");
   setEnv(t, "OMP_KIRO_AUTH_FILE", authFile);
   setEnv(t, "OMP_KIRO_MODEL_CATALOG_FILE", undefined);
   setEnv(t, "OMP_KIRO_TRANSPORT", "http");
@@ -509,10 +492,12 @@ test("environment and stored API keys route their pinned providers, and both are
   await saveKiroAuth(defaultLogin, { authFile });
   const { targets: alone } = kiroAccountTargets(await listKiroAccounts());
   assert.deepEqual(alone.map(({ provider }) => provider), ["kiro-default-key"]);
-  assert.deepEqual(pinnedKiroTargets(alone), []);
+  const single = host();
+  await kiroExtension(single.pi);
+  assert.deepEqual([...single.providers.keys()], ["kiro-http", "kiro-default-key"]);
   await saveKiroAuth({
     kind: "api-key", provider: "api-key", access_token: "ksk_fixture-work-key", region: "eu-central-1",
-  }, { authFile: kiroAccountAuthFile("work") });
+  }, { authFile, account: "work" });
   const h = host();
   const operations = [];
   let account = "work";
@@ -632,7 +617,7 @@ test("kiro-http gives a session a profile with credits, fails over on a quota re
   assert.equal(count("GetUsageLimits"), 3);
   await other.commands.get("kiro-usage").handler("", { model });
   const usage = other.messages.at(-1).content;
-  assert.match(usage, /default \(kiro-default-default0001\): 0 of 10 credits remaining/);
+  assert.match(usage, /default · Home \(kiro-default-default0001\): 0 of 10 credits remaining/);
   assert.match(usage, /work · Team EU 1 \(kiro-work-team02\): no credits remaining \(Kiro refused a request\)/);
   assert.match(usage, /work · Personal \(kiro-work-personal01\): 5 of 10 credits remaining/);
   assert.equal(count("GetUsageLimits"), 3);
@@ -643,10 +628,9 @@ test("kiro-http gives a session a profile with credits, fails over on a quota re
 test("kiro-http reports the refusal itself when no other profile can take the turn", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "kiro-pool-"));
   t.after(() => rm(root, { recursive: true, force: true }));
-  const authFile = join(root, "auth.sqlite3");
-  await saveKiroAuth(workLogin, { authFile: kiroAccountAuthFile("work", { authFile }) });
-  await saveProfileCatalog([{ arn: PERSONAL_ARN, name: "Personal" }], {
-    authFile: kiroAccountAuthFile("work", { authFile }), credential: workLogin,
+  const authFile = join(root, "accounts.sqlite3");
+  await saveKiroAuth(workLogin, {
+    authFile, account: "work", replacesLogin: true, profiles: [{ arn: PERSONAL_ARN, name: "Personal" }],
   });
   setEnv(t, "OMP_KIRO_TRANSPORT", "http");
   setEnv(t, "OMP_KIRO_AUTH_FILE", authFile);
@@ -671,13 +655,13 @@ test("kiro-http reports the refusal itself when no other profile can take the tu
 });
 
 test("only matching-partition GovCloud profiles become account targets; dead grants stay signed in", async (t) => {
-  const { authFile, workFile } = await stores(t);
+  const { authFile } = await stores(t);
   const govArn = "arn:aws-us-gov:codewhisperer:us-gov-east-1:123456789012:profile/Gov-Team";
   const gov = { ...workLogin, kind: "oidc", provider: "identity-center", region: "us-gov-west-1",
     client_id: "gov-client", client_secret: "gov-secret", profile_arn: govArn };
-  await saveKiroAuth(gov, { authFile: workFile, replacesLogin: true });
+  await saveKiroAuth(gov, { authFile, account: "work", replacesLogin: true });
   await saveProfileCatalog([{ arn: govArn, name: "Gov team" }, { arn: TEAM_ARN, name: "Foreign" }], {
-    authFile: workFile, credential: gov,
+    authFile, account: "work", credential: gov,
   });
   await saveKiroAuth({ ...defaultLogin, disabled: "invalid_grant" }, { authFile });
   const inventory = await listKiroAccounts({ authFile });
@@ -690,7 +674,7 @@ test("only matching-partition GovCloud profiles become account targets; dead gra
 });
 
 test("manual discovery publishes live pinned and pooled rows and hydrates only current account cache offline", async (t) => {
-  const { authFile, workFile } = await stores(t);
+  const { authFile } = await stores(t);
   setEnv(t, "OMP_KIRO_TRANSPORT", "http");
   setEnv(t, "OMP_KIRO_DISCOVERY", "manual");
   setEnv(t, "OMP_KIRO_AUTH_FILE", authFile);
@@ -726,6 +710,13 @@ test("manual discovery publishes live pinned and pooled rows and hydrates only c
   assert.deepEqual(h.providers.get("kiro-work-team02").models[0].input, ["text", "image"]);
   assert.match(h.messages.at(-1).content, /work\/live/);
 
+  calls.length = 0;
+  await h.commands.get("kiro-models").handler("", {
+    hasUI: false, model: { api: "kiro-cli-http", provider: "kiro-work-team02", id: "work/live" },
+  });
+  assert.deepEqual(calls, [TEAM_ARN]);
+  assert.doesNotMatch(h.messages.at(-1).content, /personal\/model|default\/model/);
+
   online = false;
   const cold = host();
   await kiroExtension(cold.pi);
@@ -733,7 +724,7 @@ test("manual discovery publishes live pinned and pooled rows and hydrates only c
   assert.equal(cold.providers.get("kiro-http").models.length, 3);
   assert.equal(cold.providers.get("kiro-work-team02").fetchDynamicModels, undefined);
 
-  await saveProfileCatalog([{ arn: TEAM_ARN, name: "Team" }], { authFile: workFile, credential: workLogin });
+  await saveProfileCatalog([{ arn: TEAM_ARN, name: "Team" }], { authFile, account: "work", credential: workLogin });
   const afterRemoval = host();
   await kiroExtension(afterRemoval.pi);
   assert.equal(afterRemoval.providers.has("kiro-work-personal01"), false);
@@ -741,7 +732,7 @@ test("manual discovery publishes live pinned and pooled rows and hydrates only c
 
   // A new login with the exact same assigned ARN must not inherit old rows.
   await saveKiroAuth({ ...workLogin, access_token: "replacement" }, {
-    authFile: workFile, replacesLogin: true, profiles: [{ arn: TEAM_ARN, name: "Team" }],
+    authFile, account: "work", replacesLogin: true, profiles: [{ arn: TEAM_ARN, name: "Team" }],
   });
   const replaced = host();
   await kiroExtension(replaced.pi);
@@ -753,13 +744,13 @@ test("manual discovery publishes live pinned and pooled rows and hydrates only c
   await kiroExtension(signedOut.pi);
   assert.deepEqual(signedOut.providers.get("kiro-http").models, []);
   assert.equal(signedOut.providers.has("kiro-default-default0001"), false);
-  assert.equal(calls.length, 3);
+  assert.deepEqual(calls, [TEAM_ARN]);
 });
 
 test("a running picker can resolve a newly cached named route without querying Kiro or changing accounts", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "kiro-open-picker-"));
   t.after(() => rm(root, { recursive: true, force: true }));
-  const authFile = join(root, "auth.sqlite3");
+  const authFile = join(root, "accounts.sqlite3");
   setEnv(t, "OMP_KIRO_TRANSPORT", "http");
   setEnv(t, "OMP_KIRO_DISCOVERY", "manual");
   setEnv(t, "OMP_KIRO_MODEL_CATALOG_FILE", undefined);
@@ -769,7 +760,7 @@ test("a running picker can resolve a newly cached named route without querying K
   setEnv(t, "PASEO_OMP_CATALOG_COMMAND", command);
   const fetch = t.mock.method(globalThis, "fetch", () => { throw new Error("unexpected online discovery"); });
   const model = { id: "gpt-shared", name: "Shared model" };
-  await saveKiroAuth(defaultLogin, { authFile });
+  await saveKiroAuth(defaultLogin, { authFile, replacesLogin: true, profiles: [{ arn: DEFAULT_ARN, name: "Home" }] });
   await saveCachedKiroModels([model], { authFile, profileArn: DEFAULT_ARN, credential: defaultLogin });
   const h = host();
   const hooks = new Map();
@@ -790,10 +781,11 @@ test("a running picker can resolve a newly cached named route without querying K
   assert.deepEqual(h.providers.get("kiro-http").models.map(row => row.id), [model.id]);
 
   // Simulate Settings saving a second account with the same bare model ID.
-  const workFile = kiroAccountAuthFile("work", { authFile });
   const credential = { ...workLogin, profile_arn: TEAM_ARN };
-  await saveKiroAuth(credential, { authFile: workFile });
-  await saveCachedKiroModels([model], { authFile: workFile, profileArn: TEAM_ARN, credential });
+  await saveKiroAuth(credential, {
+    authFile, account: "work", replacesLogin: true, profiles: [{ arn: TEAM_ARN, name: "Team" }],
+  });
+  await saveCachedKiroModels([model], { authFile, account: "work", profileArn: TEAM_ARN, credential });
   const refresh = async (provider, modelId) => {
     const args = Buffer.from(JSON.stringify({ requestId: "fixture", provider, modelId })).toString("base64url");
     await h.commands.get(command).handler(args, ctx);
@@ -805,7 +797,7 @@ test("a running picker can resolve a newly cached named route without querying K
   assert.equal(await refresh(pin, model.id), reply(true));
   assert.equal(await refresh(pin, "absent"), reply(false));
   assert.deepEqual(h.providers.get(pin).models.map(({ id, name }) => ({ id, name })), [
-    { id: model.id, name: `Kiro · work · ${model.name}` },
+    { id: model.id, name: `Kiro · work · Team · ${model.name}` },
   ]);
   assert.deepEqual(h.providers.get("kiro-http").models.map(row => row.id), [model.id]);
   assert.equal(h.messages.length, 0);

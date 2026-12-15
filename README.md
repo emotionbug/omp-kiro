@@ -77,9 +77,9 @@ The OMP adapter follows OMP's mandatory-reasoning policy: when the schema offers
 
 After upgrading from a version without effort support, OMP can still restore old model rows with `reasoning: false` from its persistent cache. Refresh the catalog with `omp models refresh kiro-http`, then start a new session (or reload the host's model list). `omp models kiro-http --json` should show the advertised `thinking` levels for supported models. A plugin upgrade alone does not invalidate OMP's model cache.
 
-On a host-cache hit, OMP may skip the plugin's model discovery callback entirely. The first HTTP turn then loads the native request schemas before building the request, sharing that load across concurrent turns and retaining it for the extension instance. Catalog failures stop the turn before generation rather than silently dropping effort. An explicit offline snapshot supplies these schemas without live model discovery.
+On a host-cache hit, OMP may skip the plugin's model discovery callback entirely. The first HTTP turn then loads the native request schemas before building the request, sharing that load across concurrent turns and retaining it for the extension instance. Catalog failures stop the turn before generation rather than silently dropping effort. Manual discovery loads these schemas from the account database without live model discovery.
 
-For existing managed Passession profiles, rerun [HTTP profile setup](#omp-http-profile-and-built-in-account-usage) and reload configuration to refresh effort options on existing model rows. Labels and supported user defaults are retained; stale unsupported choices are removed. Offline snapshots retain the native schema too and require the usual snapshot refresh/session reload. This support is HTTP-only; ACP behavior is unchanged.
+For existing managed Passession profiles, rerun [HTTP profile setup](#omp-http-profile-and-built-in-account-usage) and reload configuration to refresh effort options on existing model rows. Labels and supported user defaults are retained; stale unsupported choices are removed. Use `omp-kiro models` to refresh the per-profile offline cache. This support is HTTP-only; ACP behavior is unchanged.
 
 ## Independent HTTP authentication
 
@@ -105,7 +105,7 @@ npx github:emotionbug/omp-kiro login --account work --provider identity-center \
 npx github:emotionbug/omp-kiro login --account ci --provider api-key --region eu-central-1
 ```
 
-Every login is a named account. In a terminal, `login` and `auth import-cli` ask for the name when `--account` is omitted; otherwise `--account` is required, so a second login never silently replaces the first. Logging in again under an existing name replaces that account's login; `default` names the default store. See [Multiple accounts and pinned profiles](#multiple-accounts-and-pinned-profiles).
+Every login is a named account. In a terminal, `login` and `auth import-cli` ask for the name when `--account` is omitted; otherwise `--account` is required, so a second login never silently replaces the first. Logging in again under an existing name replaces that account's login; `default` is an ordinary account name in the shared database. See [Multiple accounts and pinned profiles](#multiple-accounts-and-pinned-profiles).
 
 Use the region where your organization configured IAM Identity Center, not the region of a Kiro service profile. If the AWS access portal address you copied ends in `/start/#/`, you can paste it as-is. Use the portal home page, not a device verification or callback link.
 
@@ -133,7 +133,7 @@ API-key login reads one `ksk_…` key from stdin, either a hidden terminal promp
 
 ### IAM profile resolution
 
-HTTP OAuth authentication resolves a missing Kiro profile through `ListAvailableProfiles` before requesting models or generation. A single assigned profile is selected and persisted automatically only if every region answered successfully, including for older managed logins that lack `profile_arn`. The OIDC issuer region stays unchanged and is distinct from the Kiro region encoded in the selected profile ARN. OAuth accounts list commercial profiles in `us-east-1` and `eu-central-1`; Identity Center logins with a `us-gov-` OIDC issuer instead use `us-gov-west-1` and `us-gov-east-1` profiles with `arn:aws-us-gov:` ARNs. Social and Builder ID logins stay commercial.
+OAuth model routes come only from a complete `ListAvailableProfiles` result. A saved ARN is not a list of assignments. Even a single profile gets its own provider without being selected automatically. The OIDC issuer region stays unchanged and is distinct from the Kiro region encoded in the selected profile ARN. OAuth accounts list commercial profiles in `us-east-1` and `eu-central-1`; Identity Center logins with a `us-gov-` OIDC issuer instead use `us-gov-west-1` and `us-gov-east-1` profiles with `arn:aws-us-gov:` ARNs. Social and Builder ID logins stay commercial.
 
 Multiple profiles are never resolved by arbitrarily picking the first. Inspect and compare them inside OMP (HTTP transport only):
 
@@ -143,13 +143,13 @@ Multiple profiles are never resolved by arbitrarily picking the first. Inspect a
 /kiro-profile <exact-profile-name-or-arn>
 ```
 
-`/kiro-profiles` lists reported profiles, marks the current selection, and queries each profile's plan, used/remaining credit pools, limits, reset dates and on-demand settings. If any region fails, a partial listing cannot replace the last complete catalog or auto-select a profile. You can still explicitly select an available ARN. A failed usage lookup stays explicitly unavailable; it is not displayed as zero and does not hide other profiles. Listing does not change the selected profile. These are metadata requests, not model generation.
+`/kiro-profiles` lists reported profiles, marks the current selection, and queries each profile's plan, used/remaining credit pools, limits, reset dates and on-demand settings. If any region fails, you can inspect the partial report but it cannot replace the last complete catalog or change the saved selection. A failed usage lookup stays explicitly unavailable; it is not displayed as zero and does not hide other profiles. Listing does not change the selected profile. These are metadata requests, not model generation.
 
 A Kiro profile is a service context associated with an AWS account and region, not an OMP configuration profile. Different profiles can return different usage, subscription settings and model access. The usage API reports values for the requested ARN, but does not establish whether pools are independent or shared across an organization. Do not add the displayed limits together or assume switching grants extra credits. Enabled on-demand usage can incur charges; these commands never enable it, purchase credits or change a subscription.
 
-`/kiro-profile` accepts an exact ARN or unique exact name; ambiguous names are rejected. Since 0.5.1, without an argument in an interactive host (OMP TUI, or Passession over RPC), it opens a selection dialog with one option per profile: name, region and account, with `(current)` on the saved selection; profiles that would share a label also show their ARN. Picking a profile runs the same selection as passing its ARN; cancelling or picking the current profile changes nothing. Hosts without interactive UI (print mode, `--no-ui`) list profiles as text instead. Switch only after the current turn finishes; the picker refuses to open while a turn is running. Selection is saved in the managed auth store and affects **all sessions sharing that store**, not just this conversation. OMP history is retained. The command refreshes the current session's Kiro model catalog; other sessions must refresh theirs before continuing. If metadata refresh fails after a switch, the new selection remains saved and the command reports that separately. Offline snapshots are account-bound and must be regenerated for the newly selected profile rather than reused.
+`/kiro-profile` accepts an exact ARN or unique exact name; ambiguous names are rejected. Since 0.5.1, without an argument in an interactive host (OMP TUI, or Passession over RPC), it opens a selection dialog with one option per profile: name, region and account, with `(current)` on the saved selection; profiles that would share a label also show their ARN. Picking a profile runs the same selection as passing its ARN; cancelling or picking the current profile changes nothing. Hosts without interactive UI (print mode, `--no-ui`) list profiles as text instead. Switch only after the current turn finishes; the picker refuses to open while a turn is running. The preference is saved only for that account. OMP history is retained. If metadata refresh fails after a switch, the new selection remains saved and the command reports that separately.
 
-Since 0.8.0 the saved selection no longer steers `kiro-http/…`, which [pools every listed profile](#kiro-http-account-pool). It remains the default account's only profile until that account's profiles are listed, and the profile an offline snapshot binds to.
+Use OMP's `/model` to pin a session. The saved preference applies to direct single-profile operations only, not pinned models or `kiro-http/…`, which [pools every listed profile](#kiro-http-account-pool).
 
 To use different profiles in different sessions at the same time, pick a pinned model provider instead; see [Multiple accounts and pinned profiles](#multiple-accounts-and-pinned-profiles). Pinning never changes the saved selection.
 
@@ -163,13 +163,15 @@ npx github:emotionbug/omp-kiro auth profile
 npx github:emotionbug/omp-kiro auth profile --profile "$PROFILE_ARN"
 ```
 
-`auth profile` without `--profile` reports the saved selection without choosing one. `auth profiles` lists profiles even when one is already selected; `--usage` compares quotas without switching. `--auth-file` chooses the managed store and `--json` returns non-secret structured results, including `complete: false` when some regions failed. Exact names require a complete catalog; `login --profile "$PROFILE_ARN"` can select an explicitly assigned ARN after authentication. Selection uses a compare-and-swap guard so lookup cannot overwrite a concurrent login/logout or profile change. Token refresh can update credentials during metadata queries, but listing and comparison never choose a profile. Rotated credentials are saved before profile discovery so a later discovery failure cannot discard the rotation.
+`auth profile` without `--profile` reports the saved selection without choosing one. `auth profiles` lists profiles even when one is already selected; `--usage` compares quotas without switching. `--auth-file` chooses the managed store and `--json` returns non-secret structured results, including `complete: false` when some regions failed. Both names and ARNs require a complete catalog; `login --profile "$PROFILE_ARN"` can select an explicitly assigned ARN after authentication. Selection uses a compare-and-swap guard so lookup cannot overwrite a concurrent login/logout or profile change. Token refresh can update credentials during metadata queries, but listing and comparison never choose a profile. Rotated credentials are saved before profile discovery so a later discovery failure cannot discard the rotation.
 
 ### Credential storage and migration
 
-HTTP uses its own SQLite file at `$XDG_CONFIG_HOME/omp-kiro/auth.sqlite3`, or `~/.config/omp-kiro/auth.sqlite3` when XDG is unset. `OMP_KIRO_AUTH_FILE` must be an absolute path. Login's `--auth-file` selects a custom file; use the same file for later OMP/Paseo sessions.
+All accounts use **`$XDG_CONFIG_HOME/omp-kiro/accounts.sqlite3`** (otherwise `~/.config/omp-kiro/accounts.sqlite3`, including on Windows). Each account has independent credentials, profiles, model caches and refresh coordination. Use the same absolute `OMP_KIRO_AUTH_FILE` or `--auth-file` for login, OMP and Passession.
 
-On Windows the unset-XDG default is `<user-home>/.config/omp-kiro/auth.sqlite3`, not a CLI/AppData credential path. For a portable deployment, set `OMP_KIRO_AUTH_FILE` to its private absolute store path for both login and the OMP/Paseo process. The plugin never discovers a portable package's sibling auth file implicitly.
+**First use:** close older clients before upgrading. Opening `accounts.sqlite3` imports the old `auth.sqlite3` (or `auth.sqlite`) as `default` and `accounts/<name>.sqlite3` as named accounts. Configured old filenames resolve to `accounts.sqlite3` in the same directory. A custom file with the old schema is upgraded in place. Successfully imported files are removed after commit, without backup. An unreadable or busy account is left in place for retry at the next startup; other accounts remain usable. Existing accounts, including signed-out ones, are never overwritten by migration.
+
+Run `omp-kiro accounts` to inspect the result without contacting Kiro. Missing profile lists are fetched during automatic discovery or `omp-kiro models`, never guessed from the previous selection. During account discovery each profile or model lookup has a 10-second limit and no automatic retries, so one offline account cannot stall the others indefinitely. For manual recovery, run `omp-kiro auth profiles --account <name>` and then `omp-kiro models`.
 
 ```bash
 npx github:emotionbug/omp-kiro auth status --json
@@ -178,7 +180,7 @@ npx github:emotionbug/omp-kiro auth logout
 
 Status never prints tokens. On POSIX the credential file is mode `0600`, with newly created directories mode `0700`; on Windows use a private user directory and appropriate ACLs. Refreshes persist rotation with compare-and-swap. Login replacement or logout clears the old catalog in the same transaction, and an older refresh cannot undo either operation. Logout changes only this plugin's store, not CLI or other service sessions.
 
-Refreshes of a given store share an in-process operation and a renewable SQLite lease across processes. Waiters can cancel at any time; a lease that stops renewing can be taken over after it expires. If refresh is permanently rejected (for example `invalid_grant`, a revoked social login, or missing refresh state), the account remains listed as signed in but unusable until a new login replaces it. No future command tries to refresh that dead grant.
+Refreshes of a given account share an in-process operation and a renewable SQLite lease across processes. Waiters can cancel at any time; a lease that stops renewing can be taken over after it expires. If refresh is permanently rejected (for example `invalid_grant`, a revoked social login, or missing refresh state), the account remains listed as signed in but unusable until a new login replaces it. No future command tries to refresh that dead grant.
 
 Version 0.2 read CLI SQLite directly; 0.3 is a clean cutover. To migrate an existing social login explicitly instead of authenticating again:
 
@@ -207,15 +209,15 @@ npx github:emotionbug/omp-kiro login --account personal --provider github
 npx github:emotionbug/omp-kiro accounts
 ```
 
-The existing store is account `default`. A named account lives in `accounts/<name>.sqlite3` beside the default store (`~/.config/omp-kiro/accounts/work.sqlite3` by default), so OMP and Passession find it through the same `OMP_KIRO_AUTH_FILE` or `XDG_CONFIG_HOME` that locates the default store. Names use 1–32 lowercase letters, digits or inner hyphens; `http` and `cli` are reserved. `--account` works with `login`, `auth status`, `auth logout`, `auth profiles`, `auth profile` and `auth import-cli`; `login` and `auth import-cli` ask for it in a terminal and require it otherwise, while the other commands default to `default`. `accounts --json` lists every account and provider without credentials.
+Use the same `accounts.sqlite3` for every login. No `default` account is required. Names use 1–32 lowercase letters, digits or inner hyphens; `http` and `cli` are reserved. `--account` works with `login`, `auth status`, `auth logout`, `auth profiles`, `auth profile` and `auth import-cli`; `login` and `auth import-cli` ask for it in a terminal and require it otherwise, while the other commands default to `default`. `accounts --json` lists every account and provider without credentials.
 
-Once a usable named account exists or there are multiple usable routes, each eligible account profile gets its own OMP model provider: `kiro-<account>-<profile id>`, where the profile ID is the ARN's final segment reduced to lowercase letters and digits, for example `kiro-work-ehga3grvqmuk/claude-sonnet-4.5`. If distinct profile ARNs in the same account reduce to the same ID, **none** gets that pinned provider. `/kiro-accounts` and `omp-kiro accounts` (including `--json`) identify the conflicting ARNs. A profile rename does not change the provider ID. Models are named `Kiro · <account> · <profile> · <model>`; the profile part is left out when the account has one profile. With only one default profile, `kiro-http/…` is the only provider.
+Every eligible account profile gets its own OMP model provider: `kiro-<account>-<profile id>`, where the profile ID is the ARN's final segment reduced to lowercase letters and digits, for example `kiro-work-ehga3grvqmuk/claude-sonnet-4.5`. If distinct profile ARNs in the same account reduce to the same ID, **none** gets that pinned provider. `/kiro-accounts` and `omp-kiro accounts` (including `--json`) identify the conflicting ARNs. A profile rename does not change the provider ID. Models are named `Kiro · <account> · <profile> · <model>`, even with just one profile. The separate `kiro-http/…` option always means automatic selection.
 
-An API-key account contributes one profileless target. Where pinning is available under the same rule, its provider is `kiro-<account>-key`. A lone default API key uses `kiro-http/…`.
+An API-key account contributes one profileless target, `kiro-<account>-key`, as well as its models in the pool.
 
-Choosing such a model pins that session to the account and profile. Generation, `/kiro-status`, `/kiro-models`, `/kiro-usage` and Kiro web search then use that login's tokens with that profile ARN. Token refresh is saved to that account's store but never changes its saved profile selection. `/kiro-model <id>` stays on the session's current pinned provider; use `/kiro-model <provider>/<id>` to change accounts or return to the `kiro-http` pool.
+Choosing such a model pins that session to the account and profile. Generation, `/kiro-status`, `/kiro-models`, `/kiro-usage` and Kiro web search then use that login's tokens with that profile ARN. Token refresh updates only that account and never changes its saved profile selection. `/kiro-model <id>` stays on the session's current pinned provider; use `/kiro-model <provider>/<id>` to change accounts or return to the `kiro-http` pool.
 
-Pinned registrations come from the local stores. After the first complete profile listing, a store can name all eligible profiles; until then it offers only its saved profile. New OMP sessions normally discover pinned providers' models at startup; in a running session `/kiro-accounts` re-reads the stores and loads added or changed providers' models into OMP. Signing an account out removes its providers, and a session still on one of its models fails instead of switching to another account. With an explicit offline snapshot, run `/kiro-accounts` after startup to load pinned providers.
+In a running session `/kiro-accounts` re-reads the database and registers added or changed providers. Signing an account out removes its providers. A session pinned to an account or profile that is no longer available fails instead of switching to another account.
 
 ### kiro-http account pool
 
@@ -223,7 +225,7 @@ Since 0.8.0, `kiro-http/<model>` uses every signed-in account profile that `omp-
 
 Remaining credits come from `GetUsageLimits`. Unexpired monthly, trial, bonus and add-on credits count; on-demand (overage) usage does not, so the pool never picks a profile just because on-demand billing is enabled. A profile whose usage is unknown (for example after a failed usage request) is picked only when no profile is known to have credits. When a single profile offers the model, no usage request is sent.
 
-Usage is cached for up to 5 minutes per profile in `usage-cache.json` beside the default auth store (mode `0600`, no credentials), shared by OMP processes using that store. A balance expires sooner if a credit grant expires or resets. A session keeps its profile without asking again; when a profile selection needs fresh usage, it makes one attempt with a 15-second limit.
+Usage is cached for up to 5 minutes per profile in `usage-cache.json` beside the account database (mode `0600`, no credentials), shared by OMP processes using that store. A balance expires sooner if a credit grant expires or resets. A session keeps its profile without asking again; when a profile selection needs fresh usage, it makes one attempt with a 15-second limit.
 
 If Kiro refuses a turn before any output for credits or request limits (HTTP 402, quota errors, hourly/daily/weekly/monthly request counts) or sign-in (HTTP 401/403, an unusable login), the cache records that profile and the same turn goes to another eligible profile. Once output has streamed or the response was metered, the turn is never moved. When no other profile can take it, OMP receives Kiro's own refusal. A new `login` or `auth import-cli` clears that account's cached entries.
 
@@ -252,7 +254,7 @@ For private device setup in Passession, enter a local account name and, for Iden
 
 ### Usage for existing OMP sessions
 
-No external plugin installation or external-plugin enablement is needed on Passession 0.13.18+. Built-in source `kiro` uses an existing managed HTTP login, including when an OMP session uses ACP. Since Passession 0.13.46 it lists every signed-in account, one row per profile when an account has several, and an agent on a pinned model shows the usage of exactly that account profile:
+No external plugin installation or external-plugin enablement is needed on Passession 0.13.18+. Built-in source `kiro` uses an existing managed HTTP login, including when an OMP session uses ACP. The external usage reader must support the shared account database; versions that only understand the previous layout cannot read migrated logins. Check discovery with:
 
 ```bash
 paseo usage ls --refresh --home "$HOME/.paseo"
@@ -266,11 +268,11 @@ For the default Kiro usage source, Passession uses the effective `KIRO_API_KEY` 
 
 The standard **Usage** panel displays account credits, plan, reset/expiry dates, and on-demand usage. Monthly, trial, bonus, and purchased pools remain separate; duplicate purchase projections are not added twice. **Account quota is not per-turn token usage**: missing reported token/cost fields are not an estimate of account credits or a claim of free usage.
 
-Pinned providers appear in the model list of Passession's built-in **OMP** provider, so each agent can pick an account and profile from the model picker or keep it in an agent profile. A `kiro-omp-http` profile created by setup lists only the `kiro-http/…` models it was configured with; add pinned model IDs to its `models` or use the built-in OMP provider.
+Pinned providers appear in the model list of Passession's built-in **OMP** provider, so each agent can pick an account and profile from the model picker or keep it in an agent profile. Rerun HTTP setup to add both pooled and pinned IDs to a `kiro-omp-http` profile.
 
 ### Auth alignment and migration
 
-`--auth-file /absolute/path/auth.sqlite3` sets the HTTP OMP profile's store. **Global discovery follows the daemon process's** `OMP_KIRO_AUTH_FILE`, absolute `XDG_CONFIG_HOME`, and `HOME`, not the setup shell or profile. **Session discovery uses only that OMP session's environment**, including its `OMP_KIRO_AUTH_FILE`; it does not fall back to the daemon's account selection. With a custom store, align login, the OMP profile, and the daemon's launch environment explicitly. Setup never copies tokens into Passession config or changes the daemon's launch environment.
+`--auth-file /absolute/path/accounts.sqlite3` sets the HTTP OMP profile's store. **Global discovery follows the daemon process's** `OMP_KIRO_AUTH_FILE`, absolute `XDG_CONFIG_HOME`, and `HOME`, not the setup shell or profile. **Session discovery uses only that OMP session's environment**, including its `OMP_KIRO_AUTH_FILE`; it does not fall back to the daemon's account selection. With a custom store, align login, the OMP profile, and the daemon's launch environment explicitly. Setup never copies tokens into Passession config or changes the daemon's launch environment.
 
 The obsolete external native usage implementation is no longer distributed here. Passession's daemon migration retires its `omp-kiro` plugin registration in favor of built-in source `kiro`; it does **not** delete the old plugin's source checkout or saved plugin settings, managed authentication, OMP profiles, or session history. Setup leaves those old plugin records/settings untouched and does not enable other external plugins. Do not remove a running old daemon's executable before completing your planned daemon upgrade; updating this checkout is not itself a daemon rollout.
 
@@ -300,11 +302,11 @@ Available in OMP, including OMP-backed Passession sessions:
 | `/kiro-model <id>`      | Change the session model on the current pinned provider; specify `<provider>/<id>` to switch providers |
 | `/kiro-usage`           | Managed HTTP account quota, credits, and reset dates (each profile's cached credits on `kiro-http`) |
 | `/kiro-profiles`        | HTTP only: list profiles and compare their reported quotas   |
-| `/kiro-profile [name-or-arn]` | HTTP only: change the default account's saved profile (picker without an argument) |
+| `/kiro-profile [name-or-arn]` | HTTP only: change the current account's saved preference (picker without an argument) |
 | `/kiro-accounts`        | HTTP only: list local accounts, profiles, and provider collisions; refresh added or changed providers |
 | `/kiro-reset`           | ACP only: close this connection, retaining OMP history       |
 
-On a pinned model, `/kiro-status`, `/kiro-models` and `/kiro-usage` report that account; on `kiro-http` or a non-Kiro model they report the [account pool](#kiro-http-account-pool). `/kiro-profiles` and `/kiro-profile` act on the default account, except that a pinned API-key model explains that keys have no profiles.
+On a pinned model, `/kiro-status`, `/kiro-models` and `/kiro-usage` report that account; on `kiro-http` or a non-Kiro model they report the [account pool](#kiro-http-account-pool). `/kiro-profiles` and `/kiro-profile` act on the pinned account, or `default` when not pinned. API keys have no profiles.
 
 These commands do not start model generation. ACP and HTTP can be logged into different accounts; ACP `/kiro-usage` explicitly identifies the separate managed HTTP login. Only the human-invoked `/kiro-login` starts sign-in. The commands do not purchase credits, enable overage billing, change host tool trust, or delete history. OMP's existing `/model`, `/compact`, and other host commands are not replaced.
 
@@ -383,19 +385,11 @@ The Bun bundle must be a readable regular UTF-8 PEM file containing only certifi
 
 **Manual discovery for offline startup:** set `OMP_KIRO_DISCOVERY=manual` for the HTTP extension. OMP can start without making any Kiro request, including when it restores a session, lists cached models, or probes its registry. Startup loads only the real model metadata already saved for the current login and its profiles. With no such metadata, run `/kiro-login` or explicitly run `/kiro-models`; they discover models and update OMP's catalog immediately. A fresh OMP process using the same auth store can then select or resume those models without fetching its catalog at startup.
 
-For an explicit refresh without an OMP session, run `omp-kiro models` (or `node auth-cli.mjs models` from a checkout). Add `--account <name>` or `--profile <exact-name-or-arn>` to scope the refresh; `--profile` alone targets `default`. Scoped output shows the matching pinned selectors when available. `--json` groups models by provider; hosts needing an OMP model list may use `--omp-json`. The managed metadata is stored beside credentials inside the per-account SQLite stores; a replacement or logout invalidates that login's saved rows. The metadata is not a credential, proof of current service availability, or a guarantee of quota.
+For an explicit refresh without an OMP session, run `omp-kiro models` (or `node auth-cli.mjs models` from a checkout). Add `--account <name>` or `--profile <exact-name-or-arn>` to scope the refresh; `--profile` alone targets `default`. Scoped output shows the matching pinned selectors when available. `--json` groups models by provider; hosts needing an OMP model list may use `--omp-json`. The managed metadata is stored per account and profile in `accounts.sqlite3`; a replacement or logout invalidates that login's saved rows. The metadata is not a credential, proof of current service availability, or a guarantee of quota.
 
 In a Passession build that supports live catalog refresh, picking a newly listed account model also reloads its saved metadata into the open OMP session if needed. The picker does not sign in, contact Kiro, or substitute the pooled model when the named route is unavailable.
 
-Manual discovery does not use a wrapper-supplied catalog. Do not combine it with the legacy snapshot option below. Without `OMP_KIRO_DISCOVERY=manual`, automatic discovery remains the default.
-
-**Offline startup integration (0.4.3):** a packaged host can set the absolute `OMP_KIRO_MODEL_CATALOG_FILE` path to its real account snapshot written by `models.cmd`. Before registering HTTP models, the async OMP factory reads current managed auth **without refreshing it** and validates that snapshot. The configured snapshot is authoritative: OMP does not register a dynamic discovery callback, so host offline/background refresh cannot erase its account rows or initiate a detached live discovery. Run `models.cmd` and reload/restart the packaged OMP session to refresh registered metadata; `/kiro-models` remains an explicitly requested live query. With no explicit path, OMP retains live discovery. A bad, missing, or wrong-account configured snapshot fails closed and asks you to refresh `models.cmd`, never silently using live discovery or invented models.
-
-With an offline snapshot configured, startup also defers **all** pinned providers: the default snapshot cannot seed any pinned account/profile catalog. Run `/kiro-accounts` explicitly when ready for live model discovery and to make pinned models available.
-
-The shared `server/model-catalog.mjs` API exports `kiroCatalogAccountId(auth)` and `readKiroModelCatalog(file, { auth })`. The latter returns unchanged raw model rows from a bounded (4 MiB) JSON envelope `{version:1,fetchedAt,accountId,models:[{id,name,contextWindow?,maxTokens?,supportedInputTypes?,additionalModelRequestFieldsSchema?}]}`. `accountId` is a SHA-256 binding to managed provider/auth kind, region, client registration, and profile ARN; without an ARN it conservatively binds the refresh token, or access token if no refresh token exists. API keys bind the key and its configured region. No token is written to the catalog. Renewal under the same profile preserves the binding; no-profile refresh-token rotation requires a new snapshot. Unknown fields, malformed or duplicate rows, and account mismatches are rejected. An empty account catalog stays empty.
-
-Snapshot age is not credential validity: genuine metadata has no synthetic TTL fallback, and expired managed auth can seed offline startup. Generation still loads/refreshes current managed credentials normally, retries only transient failures on the 30-second policy, and retains the account-change guard. The snapshot never supplies HTTP credentials or guarantees quota/model availability. Package login/logout/import must invalidate it and `models.cmd` must bind metadata to the same auth used for discovery. Hosts without a snapshot must keep readiness pending during transient live discovery outages, while retaining process-exit and caller-cancellation cleanup.
+Automatic discovery is the default. The single-account `OMP_KIRO_MODEL_CATALOG_FILE` option is no longer supported. Unset it and use `OMP_KIRO_DISCOVERY=manual` for offline startup; run `omp-kiro models` while online to populate the cache.
 
 ### Managed backend web search
 

@@ -23,11 +23,11 @@ test("HTTP setup retains the OMP harness, existing models, settings, and disable
       OMP_KIRO_COMMAND: "/custom/kiro",
       PI_CONFIG_DIR: "/isolated/omp",
       HTTPS_PROXY: "http://proxy.invalid:3128",
-      OMP_KIRO_AUTH_FILE: "/selected/auth.sqlite3",
+      OMP_KIRO_AUTH_FILE: "/selected/accounts.sqlite3",
     },
   };
   const before = structuredClone(previous);
-  const profile = prepareHttpProfile(previous, "/selected/auth.sqlite3", {
+  const profile = prepareHttpProfile(previous, "/selected/accounts.sqlite3", {
     command: ["/custom/omp"], catalog,
   });
   assert.equal(profile.extends, "omp");
@@ -41,11 +41,24 @@ test("HTTP setup retains the OMP harness, existing models, settings, and disable
 });
 
 test("a new HTTP profile uses OMP and prefixed model IDs", () => {
-  const profile = prepareHttpProfile(undefined, "/auth.sqlite3", { catalog });
+  const profile = prepareHttpProfile(undefined, "/accounts.sqlite3", { catalog });
   assert.equal(profile.extends, "omp");
   assert.deepEqual(profile.command, ["omp"]);
-  assert.deepEqual(profile.env, { OMP_KIRO_TRANSPORT: "http", OMP_KIRO_AUTH_FILE: "/auth.sqlite3" });
+  assert.deepEqual(profile.env, { OMP_KIRO_TRANSPORT: "http", OMP_KIRO_AUTH_FILE: "/accounts.sqlite3" });
   assert.deepEqual(profile.models, catalog.map((model) => ({ id: `kiro-http/${model.id}`, label: model.name })));
+});
+
+test("setup upgrades the old store path and keeps pooled and pinned rows distinct", () => {
+  const previous = { extends: "omp", env: { OMP_KIRO_TRANSPORT: "http", OMP_KIRO_AUTH_FILE: "/private/auth.sqlite3" } };
+  const profile = prepareHttpProfile(previous, "/private/accounts.sqlite3", {
+    catalog: [
+      { provider: "kiro-http", id: "auto", name: "Kiro · Auto" },
+      { provider: "kiro-work-team", id: "auto", name: "Kiro · work · Team · Auto", thinking: { efforts: ["low", "high"] } },
+    ],
+  });
+  assert.equal(profile.env.OMP_KIRO_AUTH_FILE, "/private/accounts.sqlite3");
+  assert.deepEqual(profile.models.map(({ id }) => id), ["kiro-http/auto", "kiro-work-team/auto"]);
+  assert.deepEqual(profile.models[1].thinkingOptions.map(({ id }) => id), ["auto", "off", "low", "high"]);
 });
 
 test("HTTP setup refreshes native effort choices while retaining a supported user default", () => {
@@ -70,7 +83,7 @@ test("HTTP setup refreshes native effort choices while retaining a supported use
       defaultThinkingOptionId: "low",
     }],
   };
-  const profile = prepareHttpProfile(previous, "/auth.sqlite3", {
+  const profile = prepareHttpProfile(previous, "/accounts.sqlite3", {
     catalog: [{ id: "vendor.controlled", name: "New name", additionalModelRequestFieldsSchema }],
   });
   const row = profile.models[0];
@@ -92,7 +105,7 @@ test("HTTP setup removes stale effort choices when the catalog no longer adverti
       defaultThinkingOptionId: "high",
     }],
   };
-  const profile = prepareHttpProfile(previous, "/auth.sqlite3", {
+  const profile = prepareHttpProfile(previous, "/accounts.sqlite3", {
     catalog: [{ id: "vendor.controlled", name: "New name" }],
   });
   assert.equal(Object.hasOwn(profile.models[0], "thinkingOptions"), false);
@@ -101,7 +114,7 @@ test("HTTP setup removes stale effort choices when the catalog no longer adverti
 
 test("HTTP setup refuses direct-native profiles, other harnesses, and launch/environment conflicts", () => {
   for (const existing of [
-    { enabled: true, label: "Native Kiro", env: { OMP_KIRO_AUTH_FILE: "/auth.sqlite3" } },
+    { enabled: true, label: "Native Kiro", env: { OMP_KIRO_AUTH_FILE: "/accounts.sqlite3" } },
     { extends: "codex" },
     { extends: "omp", env: { OMP_KIRO_TRANSPORT: "acp" } },
     { extends: "omp", command: ["/other/omp"], env: { OMP_KIRO_TRANSPORT: "http" } },
@@ -110,7 +123,7 @@ test("HTTP setup refuses direct-native profiles, other harnesses, and launch/env
     { extends: "omp", env: { OMP_KIRO_TRANSPORT: "http" }, models: {} },
   ]) {
     const before = structuredClone(existing);
-    assert.throws(() => prepareHttpProfile(existing, "/auth.sqlite3", { catalog }));
+    assert.throws(() => prepareHttpProfile(existing, "/accounts.sqlite3", { catalog }));
     assert.deepEqual(existing, before);
   }
 });

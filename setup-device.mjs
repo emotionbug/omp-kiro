@@ -3,7 +3,7 @@
 import { randomUUID } from "node:crypto";
 import { createInterface } from "node:readline";
 import { pathToFileURL } from "node:url";
-import { kiroAccountAuthFile } from "./server/accounts.mjs";
+import { isKiroAccountName } from "./server/accounts.mjs";
 import { authFilePath } from "./server/auth.mjs";
 import { kiroLoginFailure, loginKiroAccount } from "./server/login.mjs";
 import { isKiroOidcRegion, normalizeKiroOidcStartUrl, OidcLoginError } from "./server/oidc-login.mjs";
@@ -69,12 +69,8 @@ export async function setupDevice({ input, output, signal, authFile = authFilePa
     let account;
     for (;;) {
       account = (await askOrdinaryInput(accountLabel)).trim();
-      try {
-        kiroAccountAuthFile(account, { authFile });
-        break;
-      } catch {
-        accountLabel = `Invalid account name. ${accountHint}`;
-      }
+      if (isKiroAccountName(account)) break;
+      accountLabel = `Invalid account name. ${accountHint}`;
     }
     const provider = await ask("select", "Sign in to Kiro with", providers);
     let startUrl, region;
@@ -107,14 +103,14 @@ export async function setupDevice({ input, output, signal, authFile = authFilePa
         publish("verify", "Open the official verification page and approve this code. Never share the code with another person.", { url: verificationUri, code: userCode });
         return true;
       },
-      selectProfile: async ({ profiles, selectedArn }) => {
+      selectProfile: async ({ profiles }) => {
         // The host caps select controls at 32 options. Do not silently drop any
         // assigned profile or pick the first when there are multiple pages.
         let offset = 0;
         for (;;) {
           const page = profiles.slice(offset, offset + 30).map(({ arn, name }) => ({
             value: arn,
-            label: `${String(name || arn).replace(/[\p{Cc}]/gu, " ").slice(0, 160)}${selectedArn === arn ? " (current)" : ""}`,
+            label: String(name || arn).replace(/[\p{Cc}]/gu, " ").slice(0, 160),
           }));
           if (offset > 0) page.push({ value: "previous", label: "Previous profiles" });
           if (offset + 30 < profiles.length) page.push({ value: "next", label: "More profiles" });

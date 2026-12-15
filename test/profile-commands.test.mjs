@@ -14,7 +14,7 @@ async function fixture(t, profiles = [
 ]) {
   const dir = await mkdtemp(join(tmpdir(), "kiro-profile-command-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
-  const authFile = join(dir, "auth.sqlite3");
+  const authFile = join(dir, "accounts.sqlite3");
   await saveKiroAuth({ kind: "social", provider: "google", access_token: "SECRET-access",
     refresh_token: "SECRET-refresh", expires_at: "2099-01-01T00:00:00Z", profile_arn: first }, { authFile });
   t.mock.method(globalThis, "fetch", async (_url, init) => {

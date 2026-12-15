@@ -15,11 +15,11 @@ async function catalog(options) {
   // A key has no profiles regardless of whether its API region has been
   // resolved yet. Do not probe its region for a profile-only command.
   if ((await readKiroAuth(options)).kind === "api-key") return { profiles: [], apiKey: true };
-  const credential = await loadKiroAuth({ ...options, resolveProfile: false });
+  const credential = await loadKiroAuth(options);
   if (credential.kind === "api-key") return { profiles: [], apiKey: true };
   const { profiles, complete } = await queryKiroProfiles(credential, options);
   if (complete)
-    await saveProfileCatalog(profiles, { authFile: options.authFile, credential, signal: options.signal });
+    await saveProfileCatalog(profiles, { authFile: options.authFile, account: options.account, credential, signal: options.signal });
   return { credential, profiles, complete };
 }
 
@@ -44,7 +44,6 @@ export async function fetchKiroProfileUsage(options = {}) {
           credential = await loadKiroAuth({
             ...options, signal, fetchImpl, retry,
             expectedCredential: credential,
-            resolveProfile: false,
           });
           return { ...credential, profile_arn: profile.arn };
         },
@@ -76,8 +75,8 @@ export async function selectKiroProfile(selector, options = {}) {
   if (apiKey)
     throw Object.assign(new KiroAuthError("Kiro API keys have no profiles."), { code: "api_key_no_profiles" });
   const exactArn = profiles.find((profile) => profile.arn === selector);
-  if (!exactArn && !complete)
-    throw new KiroAuthError("Kiro profile lookup was incomplete; specify an available profile ARN or try again.", "partial_profiles");
+  if (!complete)
+    throw new KiroAuthError("Kiro profile lookup was incomplete; retry before selecting a profile.", "partial_profiles");
   const matches = exactArn ? [exactArn] : profiles.filter((profile) => profile.name === selector);
   if (!matches.length)
     throw Object.assign(

@@ -6,10 +6,13 @@ import { test } from "node:test";
 import {
   KiroAuthError,
   loadKiroAuth,
+  loadKiroServiceAuth,
   logoutKiroAuth,
+  pinnedKiroAuth,
   readAuthSnapshot,
   readProfileCatalog,
   saveKiroAuth,
+  saveProfileCatalog,
 } from "../server/auth.mjs";
 import {
   fetchKiroProfileUsage,
@@ -48,7 +51,7 @@ const usagePayload = (limit = 100, plan = "Q_DEVELOPER_STANDALONE_FREE") => ({
 async function fixture(t, value = credential) {
   const directory = await mkdtemp(join(tmpdir(), "omp-kiro-profiles-"));
   t.after(() => rm(directory, { recursive: true, force: true }));
-  const authFile = join(directory, "auth.sqlite3");
+  const authFile = join(directory, "accounts.sqlite3");
   await saveKiroAuth(value, { authFile });
   return {
     authFile,
@@ -112,7 +115,11 @@ test("listing zero, one, or multiple assigned profiles never selects an unresolv
       ...f.options, fetchImpl: async () => Response.json({ profiles: assigned }),
     });
     assert.equal(report.selectedArn, null);
-    assert.equal(report.profiles.length, assigned.length);
+    assert.deepEqual(report.profiles.map(({ arn }) => arn), assigned.map(({ arn }) => arn));
+    assert.deepEqual((await readProfileCatalog(f.options)).profiles, report.profiles);
+    await assert.rejects(loadKiroServiceAuth({
+      ...f.options, fetchImpl: async () => assert.fail("service authentication must not discover profiles"),
+    }), { code: "profile_unavailable" });
     assert.equal(await f.raw(), before);
   }
 });
@@ -129,17 +136,22 @@ test("partial profile discovery never auto-selects or replaces the last complete
   assert.equal(report.complete, false);
   assert.deepEqual(report.profiles.map(({ arn }) => arn), [A]);
   assert.equal(await readProfileCatalog({ authFile: f.authFile }), null);
-  await assert.rejects(loadKiroAuth(partial), (error) =>
-    /incomplete/.test(error.message) && error.profiles.length === 1 && error.profiles[0].arn === A);
+  assert.deepEqual(await loadKiroAuth(partial), unresolved);
+  const pin = pinnedKiroAuth({ authFile: f.authFile, profileArn: A });
+  await assert.rejects(pin(partial), { code: "profile_unavailable" });
+  for (const selector of ["Personal", A])
+    await assert.rejects(selectKiroProfile(selector, partial), { code: "partial_profiles" });
   assert.deepEqual(await f.read(), unresolved);
-  await assert.rejects(selectKiroProfile("Personal", partial), { code: "partial_profiles" });
+  assert.equal(await readProfileCatalog(f.options), null);
 
   await listKiroProfiles({ ...f.options, fetchImpl: async () => Response.json({ profiles }) });
   const saved = await readProfileCatalog({ authFile: f.authFile });
   assert.deepEqual(saved.profiles.map(({ arn }) => arn), [A, B]);
   assert.equal((await listKiroProfiles(partial)).complete, false);
+  await assert.rejects(selectKiroProfile(A, partial), { code: "partial_profiles" });
   assert.deepEqual(await readProfileCatalog({ authFile: f.authFile }), saved);
-  assert.equal((await selectKiroProfile(A, partial)).arn, A, "an explicitly assigned ARN can be selected");
+  assert.equal((await pin(partial)).profile_arn, A);
+  assert.deepEqual(await f.read(), unresolved);
 });
 
 test("OIDC issuer region does not replace the selected profile service region", async (t) => {
@@ -378,14 +390,16 @@ test("failed catalog lookup or selection keeps successfully rotated single-use t
   }
 });
 
-test("resolveProfile false survives shared refresh recursion without automatic selection", async (t) => {
+test("concurrent metadata and pinned requests share a refresh without persisting a selection", async (t) => {
   const expired = { ...credential, expires_at: "2026-10-24T00:00:00Z" };
   delete expired.profile_arn;
   const f = await fixture(t, expired);
+  await saveProfileCatalog([{ arn: B, name: "Work" }], { authFile: f.authFile, credential: expired });
+  const pin = pinnedKiroAuth({ authFile: f.authFile, profileArn: B });
   const started = Promise.withResolvers(), release = Promise.withResolvers();
   let calls = 0;
   const options = {
-    ...f.options, resolveProfile: false,
+    ...f.options,
     fetchImpl: async () => {
       calls++;
       started.resolve();
@@ -396,11 +410,15 @@ test("resolveProfile false survives shared refresh recursion without automatic s
   const first = loadKiroAuth(options);
   await started.promise;
   const second = loadKiroAuth(options);
+  const pinned = pin(options);
   release.resolve();
-  const results = await Promise.all([first, second]);
+  const [owner, waiter, routed] = await Promise.all([first, second, pinned]);
   assert.equal(calls, 1);
-  for (const result of results) assert.equal(result.profile_arn, undefined);
-  assert.equal((await f.read()).profile_arn, undefined);
+  assert.equal(owner.refresh_token, "rotated-refresh");
+  assert.equal(owner.profile_arn, undefined);
+  assert.deepEqual(waiter, owner);
+  assert.deepEqual(routed, { ...owner, profile_arn: B });
+  assert.deepEqual(await f.read(), owner);
 });
 
 test("comparison refreshes a replay with the stored identity, not the in-memory profile", async (t) => {

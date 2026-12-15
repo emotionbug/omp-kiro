@@ -1,12 +1,15 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdtemp, rm, stat } from "node:fs/promises";
 import { register } from "node:module";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { z } from "zod";
-import { readAuthSnapshot, saveKiroAuth } from "../server/auth.mjs";
-import { kiroCatalogAccountId, readKiroModelCatalog } from "../server/model-catalog.mjs";
+import {
+  readAuthSnapshot, readCachedKiroModels, saveCachedKiroModels, saveKiroAuth, saveProfileCatalog,
+} from "../server/auth.mjs";
+import { kiroCatalogAccountId } from "../server/model-catalog.mjs";
 import { crc32 } from "../server/eventstream.mjs";
 
 // Supply the host event stream and schema projection. Catalog loading, HTTP request
@@ -34,29 +37,35 @@ const { default: kiroExtension } = await import("../index.js");
 const auth = {
   kind: "social",
   provider: "google",
-  profile_arn: "arn:aws:codewhisperer:us-east-1:123456789012:profile/catalog-fixture",
   access_token: "catalog-access-secret",
   refresh_token: "catalog-refresh-secret",
   expires_at: "2000-01-01T00:00:00Z",
 };
+const currentAuth = { ...auth, expires_at: "2999-01-01T00:00:00Z" };
+const profile = {
+  arn: "arn:aws:codewhisperer:us-east-1:123456789012:profile/catalog-fixture",
+  name: "Original",
+};
+const pin = "kiro-default-catalogfixture";
 const models = [
   { id: "vendor.Exact-ID:2026/v2", name: "Exact model · name", contextWindow: 234567, maxTokens: 12345 },
   { id: "second", name: "Second" },
 ];
-async function fixture(t, credential = auth) {
+
+async function fixture(t, { credential = auth, discovery = "manual", profiles = [profile] } = {}) {
   const root = await mkdtemp(join(tmpdir(), "kiro-catalog-"));
   t.after(() => rm(root, { recursive: true, force: true }));
-  const file = join(root, "models.json");
-  const authFile = join(root, "auth.sqlite3");
-  const snapshot = {
-    version: 1,
-    fetchedAt: "2001-01-01T00:00:00.000Z",
-    accountId: kiroCatalogAccountId(credential),
-    models,
-  };
-  await writeFile(file, JSON.stringify(snapshot));
+  const authFile = join(root, "accounts.sqlite3");
+  setEnv(t, "OMP_KIRO_AUTH_FILE", authFile);
+  setEnv(t, "OMP_KIRO_TRANSPORT", undefined);
+  setEnv(t, "OMP_KIRO_DISCOVERY", discovery);
+  setEnv(t, "OMP_KIRO_MODEL_CATALOG_FILE", undefined);
+  setEnv(t, "KIRO_API_KEY", undefined);
   await saveKiroAuth(credential, { authFile });
-  return { root, file, authFile, snapshot };
+  if (credential.kind === "api-key") return { authFile, credential };
+  if (profiles) assert.ok(await saveProfileCatalog(profiles, { authFile, credential }));
+  // A pin carries its own ARN even when the saved login has no selection.
+  return { authFile, profileArn: profile.arn, credential: { ...credential, profile_arn: profile.arn } };
 }
 
 function noNetwork(t) {
@@ -78,18 +87,26 @@ function setEnv(t, name, value) {
   });
 }
 
-test("bounded account snapshot preserves exact rows and old metadata without auth or network side effects", async (t) => {
+test("offline cache preserves exact rows without refreshing an expired login or copying secrets", async (t) => {
   noNetwork(t);
   const f = await fixture(t);
-  const before = await readAuthSnapshot({ authFile: f.authFile });
+  await saveCachedKiroModels(models, f);
+  const before = await readAuthSnapshot(f);
   const modified = (await stat(f.authFile)).mtimeMs;
-  assert.deepEqual(await readKiroModelCatalog(f.file, { auth }), models);
-  assert.equal(await readAuthSnapshot({ authFile: f.authFile }), before);
+  assert.deepEqual(await readCachedKiroModels(f), models);
+  assert.equal(await readAuthSnapshot(f), before);
   assert.equal((await stat(f.authFile)).mtimeMs, modified);
-  assert.doesNotMatch(await readFile(f.file, "utf8"), /catalog-access-secret|catalog-refresh-secret|arn:aws/);
+  const db = new DatabaseSync(f.authFile, { readOnly: true });
+  try {
+    const row = db.prepare("SELECT value FROM credentials WHERE account = ? AND id = ?")
+      .get("default", `models:${profile.arn}`);
+    assert.doesNotMatch(row.value, /catalog-access-secret|catalog-refresh-secret|arn:aws/);
+  } finally {
+    db.close();
+  }
 });
 
-test("version one snapshots retain native schemas without synthesizing absent controls", async (t) => {
+test("managed models retain native schemas without synthesizing absent controls", async (t) => {
   const f = await fixture(t);
   const schema = {
     type: "object",
@@ -102,84 +119,113 @@ test("version one snapshots retain native schemas without synthesizing absent co
     { ...models[0], additionalModelRequestFieldsSchema: schema },
     { ...models[1], additionalModelRequestFieldsSchema: null },
   ];
-  await writeFile(f.file, JSON.stringify({ ...f.snapshot, models: rows }));
-  assert.deepEqual(await readKiroModelCatalog(f.file, { auth }), [
-    rows[0], models[1],
-  ]);
+  await saveCachedKiroModels(rows, f);
+  assert.deepEqual(await readCachedKiroModels(f), [rows[0], models[1]]);
   for (const malformed of [[], "{}", false, { properties: [] }, {
     properties: { output_config: { properties: { effort: { enum: ["high", 1] } } } },
   }]) {
-    await writeFile(f.file, JSON.stringify({
-      ...f.snapshot, models: [{ ...models[0], additionalModelRequestFieldsSchema: malformed }],
-    }));
-    await assert.rejects(readKiroModelCatalog(f.file, { auth }), /malformed.*schema.*models\.cmd/);
+    await assert.rejects(saveCachedKiroModels([
+      { ...models[0], additionalModelRequestFieldsSchema: malformed },
+    ], f), /malformed.*schema/);
   }
+  assert.deepEqual(await readCachedKiroModels(f), [rows[0], models[1]]);
 });
 
-test("profile-preserving token renewal is accepted but provider/profile/issuer changes are rejected", async (t) => {
+test("renewal preserves profile caches, but stale discovery and changed identities cannot reuse them", async (t) => {
   const f = await fixture(t);
+  await saveCachedKiroModels(models, f);
   const renewed = { ...auth, access_token: "new-access", refresh_token: "new-refresh" };
-  assert.equal(kiroCatalogAccountId(renewed), kiroCatalogAccountId(auth));
-  assert.deepEqual(await readKiroModelCatalog(f.file, { auth: renewed }), models);
+  await saveKiroAuth(renewed, f);
+  assert.deepEqual(await readCachedKiroModels(f), models);
+  await assert.rejects(saveCachedKiroModels([], f), { code: "credential_changed" });
+  assert.deepEqual(await readCachedKiroModels(f), models);
   for (const changed of [
-    { ...auth, profile_arn: `${auth.profile_arn}-other` },
     { ...auth, provider: "github" },
     { ...auth, region: "eu-central-1" },
     { ...auth, kind: "oidc", provider: "builder-id", region: "us-east-1", client_id: "other-client" },
-  ]) await assert.rejects(readKiroModelCatalog(f.file, { auth: changed }), /different managed account.*models\.cmd/);
-});
-
-test("without a profile ARN refresh-token rotation fails closed; access-only identities bind access tokens", async (t) => {
-  const unprofiled = { ...auth };
-  delete unprofiled.profile_arn;
-  const f = await fixture(t, unprofiled);
-  assert.deepEqual(await readKiroModelCatalog(f.file, {
-    auth: { ...unprofiled, access_token: "rotated-access-only" },
-  }), models);
-  await assert.rejects(readKiroModelCatalog(f.file, {
-    auth: { ...unprofiled, refresh_token: "rotated-refresh" },
-  }), /different managed account.*models\.cmd/);
-  const accessOnly = { ...unprofiled };
-  delete accessOnly.refresh_token;
-  assert.notEqual(kiroCatalogAccountId(accessOnly), kiroCatalogAccountId({ ...accessOnly, access_token: "other" }));
-  assert.throws(() => kiroCatalogAccountId({ kind: "social", provider: "google" }), /models\.cmd/);
-});
-
-test("empty stays empty; malformed, secret-bearing, oversized, and missing catalogs fail closed", async (t) => {
-  const f = await fixture(t);
-  await writeFile(f.file, JSON.stringify({ ...f.snapshot, models: [] }));
-  assert.deepEqual(await readKiroModelCatalog(f.file, { auth }), []);
-  for (const invalid of [
-    "not JSON", "\ufffd", JSON.stringify({ ...f.snapshot, version: 2 }),
-    JSON.stringify({ ...f.snapshot, fetchedAt: "yesterday" }),
-    JSON.stringify({ ...f.snapshot, accountId: undefined }),
-    JSON.stringify({ ...f.snapshot, access_token: "must-not-be-a-catalog-field" }),
-    JSON.stringify({ ...f.snapshot, models: [{ id: "", name: "Missing ID" }] }),
-    JSON.stringify({ ...f.snapshot, models: [{ id: "one", name: " " }] }),
-    JSON.stringify({ ...f.snapshot, models: [{ id: "one", name: "One", contextWindow: 0 }] }),
-    JSON.stringify({ ...f.snapshot, models: [{ id: "one", name: "One", maxTokens: 1.5 }] }),
-    JSON.stringify({ ...f.snapshot, models: [{ ...models[0], additionalModelRequestFieldsSchema: {
-      properties: { max_tokens: { minimum: 20000, maximum: 64000 } },
-    } }] }),
-    JSON.stringify({ ...f.snapshot, models: [models[0], models[0]] }),
-    JSON.stringify({ ...f.snapshot, models: [{ ...models[0], token: "secret" }] }),
-    " ".repeat(4 * 1024 * 1024 + 1),
   ]) {
-    await writeFile(f.file, invalid);
-    await assert.rejects(readKiroModelCatalog(f.file, { auth }), /models\.cmd/);
+    await saveKiroAuth(changed, f);
+    assert.equal(await readCachedKiroModels(f), undefined);
   }
-  await writeFile(f.file, Buffer.from([0xff, 0xfe]));
-  await assert.rejects(readKiroModelCatalog(f.file, { auth }), /models\.cmd/);
-  await assert.rejects(readKiroModelCatalog(join(f.root, "missing.json"), { auth }), /models\.cmd/);
-  await assert.rejects(readKiroModelCatalog("relative.json", { auth }), /models\.cmd/);
+});
+
+test("OAuth caches require a listed profile, not an access token, refresh token or saved selection", async (t) => {
+  noNetwork(t);
+  const f = await fixture(t, { credential: { ...auth, profile_arn: profile.arn }, profiles: null });
+  assert.throws(() => kiroCatalogAccountId(auth), /no managed profile binding/);
+  assert.throws(() => kiroCatalogAccountId({ ...auth, refresh_token: undefined }), /no managed profile binding/);
+  await assert.rejects(saveCachedKiroModels(models, f), { code: "credential_changed" });
+  const h = registrationHost();
+  await kiroExtension(h.pi);
+  assert.deepEqual([...h.providers.keys()], ["kiro-http"]);
+  assert.deepEqual(h.providers.get("kiro-http").models, []);
+  assert.ok(await saveProfileCatalog([profile], f));
+  await saveCachedKiroModels(models, f);
+  assert.equal(await readCachedKiroModels({ authFile: f.authFile }), undefined);
+  assert.ok(await saveProfileCatalog([{ ...profile, arn: `${profile.arn}-other` }], f));
+  assert.equal(await readCachedKiroModels(f), undefined);
+  await assert.rejects(saveCachedKiroModels(models, f), { code: "credential_changed" });
+});
+
+test("replacing one login clears its cached profiles without disturbing another account in the same store", async (t) => {
+  noNetwork(t);
+  const f = await fixture(t);
+  const other = { ...f, account: "work" };
+  await saveKiroAuth(auth, other);
+  assert.ok(await saveProfileCatalog([profile], { ...other, credential: auth }));
+  await saveCachedKiroModels([models[0]], f);
+  await saveCachedKiroModels([models[1]], other);
+  assert.deepEqual(await readCachedKiroModels(f), [models[0]]);
+  assert.deepEqual(await readCachedKiroModels(other), [models[1]]);
+  await saveKiroAuth(currentAuth, { ...f, replacesLogin: true, profiles: [profile] });
+  assert.equal(await readCachedKiroModels(f), undefined);
+  assert.deepEqual(await readCachedKiroModels(other), [models[1]]);
+  const h = registrationHost();
+  await kiroExtension(h.pi);
+  assert.deepEqual(h.providers.get(pin).models, []);
+  for (const provider of ["kiro-http", "kiro-work-catalogfixture"])
+    assert.deepEqual(h.providers.get(provider).models.map(({ id }) => id), [models[1].id]);
+});
+
+test("missing and corrupt cache rows are misses; invalid writes do not overwrite an empty catalog", async (t) => {
+  const f = await fixture(t);
+  assert.equal(await readCachedKiroModels(f), undefined);
+  await saveCachedKiroModels([], f);
+  for (const invalid of [
+    null, [{ id: "", name: "Missing ID" }], [{ id: "one", name: " " }],
+    [{ id: "one", name: "One", contextWindow: 0 }], [{ id: "one", name: "One", maxTokens: 1.5 }],
+    [{ ...models[0], additionalModelRequestFieldsSchema: {
+      properties: { max_tokens: { minimum: 20000, maximum: 64000 } },
+    } }],
+    [models[0], models[0]], [{ ...models[0], token: "secret" }],
+    [{ ...models[0], name: "x".repeat(4 * 1024 * 1024) }],
+  ]) await assert.rejects(saveCachedKiroModels(invalid, f), /model catalog/);
+  assert.deepEqual(await readCachedKiroModels(f), []);
+  const valid = { version: 1, accountId: kiroCatalogAccountId(f.credential), models };
+  const db = new DatabaseSync(f.authFile);
+  try {
+    const update = db.prepare("UPDATE credentials SET value = ? WHERE account = ? AND id = ?");
+    for (const value of [
+      "not JSON", "\ufffd", JSON.stringify({ ...valid, version: 2 }),
+      JSON.stringify({ ...valid, accountId: undefined }),
+      JSON.stringify({ ...valid, models: [{ ...models[0], token: "secret" }] }),
+      " ".repeat(4 * 1024 * 1024) + JSON.stringify(valid),
+    ]) {
+      update.run(value, "default", `models:${profile.arn}`);
+      assert.equal(await readCachedKiroModels(f), undefined);
+    }
+  } finally {
+    db.close();
+  }
 });
 
 function registrationHost() {
-  const providers = [];
+  const providers = new Map();
   return {
     providers,
     pi: { zod: z, on() {}, registerCommand() {}, registerTool() {},
-      registerProvider: (id, config) => providers.push({ id, config }) },
+      registerProvider: (id, config) => providers.set(id, config),
+      unregisterProvider: (id) => providers.delete(id) },
   };
 }
 
@@ -194,7 +240,7 @@ function profileCommandHost() {
     isIdle: () => true,
     modelRegistry: {
       async refreshProvider(provider) {
-        const { config } = h.providers.findLast((entry) => entry.id === provider);
+        const config = h.providers.get(provider);
         catalogs.set(provider, config.fetchDynamicModels ? await config.fetchDynamicModels() : config.models);
       },
       find: (provider, id) => {
@@ -213,44 +259,45 @@ function profileCommandHost() {
   return h;
 }
 
-test("default OMP transport registers authoritative HTTP account models offline without CLI discovery", async (t) => {
+test("manual discovery publishes the sole OAuth profile and the HTTP pool offline, even for an empty cache", async (t) => {
   noNetwork(t);
   const f = await fixture(t);
-  setEnv(t, "OMP_KIRO_TRANSPORT", undefined);
-  setEnv(t, "OMP_KIRO_AUTH_FILE", f.authFile);
-  setEnv(t, "OMP_KIRO_MODEL_CATALOG_FILE", f.file);
+  await saveCachedKiroModels(models, f);
   const h = registrationHost();
   await kiroExtension(h.pi);
-  assert.equal(h.providers.length, 1);
-  const { id, config } = h.providers[0];
-  assert.equal(id, "kiro-http");
-  assert.deepEqual(config.models.map(({ id, name, contextWindow, maxTokens }) => ({ id, name, contextWindow, maxTokens })), [
-    { ...models[0], name: `Kiro · ${models[0].name}` },
-    { ...models[1], name: `Kiro · ${models[1].name}`, contextWindow: 128000, maxTokens: 16000 },
-  ]);
-  assert.equal(Object.hasOwn(config, "fetchDynamicModels"), false);
-  assert.equal(typeof config.streamSimple, "function");
-  await writeFile(f.file, JSON.stringify({ ...f.snapshot, models: [] }));
+  assert.deepEqual(new Set(h.providers.keys()), new Set(["kiro-http", pin]));
+  for (const [provider, label] of [["kiro-http", "Kiro"], [pin, "Kiro · default · Original"]]) {
+    const config = h.providers.get(provider);
+    assert.deepEqual(config.models.map(({ id, name, contextWindow, maxTokens }) => ({ id, name, contextWindow, maxTokens })), [
+      { ...models[0], name: `${label} · ${models[0].name}` },
+      { ...models[1], name: `${label} · ${models[1].name}`, contextWindow: 128000, maxTokens: 16000 },
+    ]);
+    assert.equal(Object.hasOwn(config, "fetchDynamicModels"), false);
+    assert.equal(typeof config.streamSimple, "function");
+  }
+  await saveCachedKiroModels([], f);
   const empty = registrationHost();
   await kiroExtension(empty.pi);
-  assert.deepEqual(empty.providers[0].config.models, []);
-  assert.equal(Object.hasOwn(empty.providers[0].config, "fetchDynamicModels"), false);
+  for (const provider of ["kiro-http", pin]) {
+    assert.deepEqual(empty.providers.get(provider).models, []);
+    assert.equal(Object.hasOwn(empty.providers.get(provider), "fetchDynamicModels"), false);
+  }
 });
 
-test("OMP configured wrong-account snapshot rejects before registration; no explicit path keeps live discovery", async (t) => {
+test("the retired file option rejects before registration; automatic discovery exposes both lazy providers", async (t) => {
   noNetwork(t);
-  const f = await fixture(t);
-  setEnv(t, "OMP_KIRO_TRANSPORT", "http");
-  setEnv(t, "OMP_KIRO_AUTH_FILE", f.authFile);
-  setEnv(t, "OMP_KIRO_MODEL_CATALOG_FILE", f.file);
-  await saveKiroAuth({ ...auth, profile_arn: `${auth.profile_arn}-other` }, { authFile: f.authFile });
+  const f = await fixture(t, { discovery: "automatic" });
+  process.env.OMP_KIRO_MODEL_CATALOG_FILE = join(dirname(f.authFile), "models.json");
   const h = registrationHost();
-  await assert.rejects(kiroExtension(h.pi), /different managed account.*models\.cmd/);
-  assert.deepEqual(h.providers, []);
+  await assert.rejects(kiroExtension(h.pi), /Unset OMP_KIRO_MODEL_CATALOG_FILE.*OMP_KIRO_DISCOVERY=manual/);
+  assert.equal(h.providers.size, 0);
   delete process.env.OMP_KIRO_MODEL_CATALOG_FILE;
   await kiroExtension(h.pi);
-  assert.equal(Object.hasOwn(h.providers[0].config, "models"), false);
-  assert.equal(typeof h.providers[0].config.fetchDynamicModels, "function");
+  assert.deepEqual(new Set(h.providers.keys()), new Set(["kiro-http", pin]));
+  for (const config of h.providers.values()) {
+    assert.equal(Object.hasOwn(config, "models"), false);
+    assert.equal(typeof config.fetchDynamicModels, "function");
+  }
 });
 
 
@@ -287,10 +334,7 @@ const cachedSchema = {
 };
 
 test("host cache hits recover native effort schemas in each new extension instance", async (t) => {
-  const f = await fixture(t, { ...auth, expires_at: "2999-01-01T00:00:00Z" });
-  setEnv(t, "OMP_KIRO_TRANSPORT", "http");
-  setEnv(t, "OMP_KIRO_AUTH_FILE", f.authFile);
-  setEnv(t, "OMP_KIRO_MODEL_CATALOG_FILE", undefined);
+  await fixture(t, { credential: currentAuth, discovery: "automatic" });
   let discoveries = 0;
   const requests = [];
   t.mock.method(globalThis, "fetch", async (url, init) => {
@@ -307,7 +351,7 @@ test("host cache hits recover native effort schemas in each new extension instan
   for (let instance = 1; instance <= 2; instance++) {
     const h = registrationHost();
     await kiroExtension(h.pi);
-    const { config } = h.providers[0];
+    const config = h.providers.get("kiro-http");
     assert.equal(discoveries, instance - 1, "registration stays lazy");
     // OMP restored its own model cache, so fetchDynamicModels is never invoked.
     for (const options of [{ reasoning: "high" }, { forceReasoningOff: true }]) {
@@ -329,15 +373,11 @@ test("host cache hits recover native effort schemas in each new extension instan
   }
 });
 
-test("snapshot effort generation uses its native schema without live model discovery", async (t) => {
-  const f = await fixture(t, { ...auth, expires_at: "2999-01-01T00:00:00Z" });
-  setEnv(t, "OMP_KIRO_TRANSPORT", "http");
-  setEnv(t, "OMP_KIRO_AUTH_FILE", f.authFile);
-  setEnv(t, "OMP_KIRO_MODEL_CATALOG_FILE", f.file);
-  await writeFile(f.file, JSON.stringify({
-    ...f.snapshot,
-    models: [{ id: "cached", name: "Cached", additionalModelRequestFieldsSchema: cachedSchema }],
-  }));
+test("manual effort generation uses its native schema without live model discovery", async (t) => {
+  const f = await fixture(t, { credential: currentAuth });
+  await saveCachedKiroModels([
+    { id: "cached", name: "Cached", additionalModelRequestFieldsSchema: cachedSchema },
+  ], f);
   const requests = [];
   t.mock.method(globalThis, "fetch", async (url, init) => {
     assert.equal(new URL(url).hostname, "runtime.us-east-1.kiro.dev");
@@ -346,17 +386,17 @@ test("snapshot effort generation uses its native schema without live model disco
   });
   const h = registrationHost();
   await kiroExtension(h.pi);
-  const result = await h.providers[0].config.streamSimple(cachedModel, turnContext, { reasoning: "low" }).result();
-  assert.equal(result.type, "done");
-  assert.deepEqual(result.message.content, [{ type: "text", text: "Kiro answer" }]);
-  assert.deepEqual(requests, [{ reasoning: { effort: "low" } }]);
+  for (const provider of [pin, "kiro-http"]) {
+    const model = { ...cachedModel, provider };
+    const result = await h.providers.get(provider).streamSimple(model, turnContext, { reasoning: "low" }).result();
+    assert.equal(result.type, "done");
+    assert.deepEqual(result.message.content, [{ type: "text", text: "Kiro answer" }]);
+  }
+  assert.deepEqual(requests, [{ reasoning: { effort: "low" } }, { reasoning: { effort: "low" } }]);
 });
 
 test("failed cache hydration rejects the turn before generation and can be retried", async (t) => {
-  const f = await fixture(t, { ...auth, expires_at: "2999-01-01T00:00:00Z" });
-  setEnv(t, "OMP_KIRO_TRANSPORT", "http");
-  setEnv(t, "OMP_KIRO_AUTH_FILE", f.authFile);
-  setEnv(t, "OMP_KIRO_MODEL_CATALOG_FILE", undefined);
+  await fixture(t, { credential: currentAuth, discovery: "automatic" });
   let discoveries = 0;
   const requests = [];
   t.mock.method(globalThis, "fetch", async (url, init) => {
@@ -369,7 +409,7 @@ test("failed cache hydration rejects the turn before generation and can be retri
   });
   const h = registrationHost();
   await kiroExtension(h.pi);
-  const { config } = h.providers[0];
+  const config = h.providers.get("kiro-http");
   const failure = await config.streamSimple(cachedModel, turnContext, { reasoning: "high" }).result();
   assert.equal(failure.type, "error");
   assert.match(failure.error.errorMessage, /model catalog failed \(HTTP 403\)/);
@@ -381,10 +421,7 @@ test("failed cache hydration rejects the turn before generation and can be retri
 });
 
 test("cancelling one concurrent cache-hit turn leaves the shared schema load usable", async (t) => {
-  const f = await fixture(t, { ...auth, expires_at: "2999-01-01T00:00:00Z" });
-  setEnv(t, "OMP_KIRO_TRANSPORT", "http");
-  setEnv(t, "OMP_KIRO_AUTH_FILE", f.authFile);
-  setEnv(t, "OMP_KIRO_MODEL_CATALOG_FILE", undefined);
+  await fixture(t, { credential: currentAuth, discovery: "automatic" });
   const discovery = Promise.withResolvers();
   const started = Promise.withResolvers();
   let discoveries = 0;
@@ -400,7 +437,7 @@ test("cancelling one concurrent cache-hit turn leaves the shared schema load usa
   });
   const h = registrationHost();
   await kiroExtension(h.pi);
-  const { config } = h.providers[0];
+  const config = h.providers.get("kiro-http");
   const controller = new AbortController();
   const cancelled = config.streamSimple(cachedModel, turnContext, {
     reasoning: "high", signal: controller.signal,
@@ -423,10 +460,7 @@ test("cancelling one concurrent cache-hit turn leaves the shared schema load usa
 });
 
 test("OMP Auto/off uses the native minimum for mandatory reasoning, not the model default", async (t) => {
-  const f = await fixture(t, { ...auth, expires_at: "2999-01-01T00:00:00Z" });
-  setEnv(t, "OMP_KIRO_TRANSPORT", "http");
-  setEnv(t, "OMP_KIRO_AUTH_FILE", f.authFile);
-  setEnv(t, "OMP_KIRO_MODEL_CATALOG_FILE", undefined);
+  await fixture(t, { credential: currentAuth, discovery: "automatic" });
   let schema;
   const requests = [];
   t.mock.method(globalThis, "fetch", async (url, init) => {
@@ -445,7 +479,7 @@ test("OMP Auto/off uses the native minimum for mandatory reasoning, not the mode
     } };
     const h = registrationHost();
     await kiroExtension(h.pi);
-    const { config } = h.providers[0];
+    const config = h.providers.get("kiro-http");
     const start = requests.length;
     // No dynamic discovery callback: the request schema must also be hydrated
     // when the host supplies a cached model with missing thinking metadata.
@@ -478,10 +512,7 @@ test("OMP Auto/off uses the native minimum for mandatory reasoning, not the mode
 });
 
 test("OMP off uses the selected profile's native control even for omitted effort or a stale host model", async (t) => {
-  const f = await fixture(t, { ...auth, expires_at: "2999-01-01T00:00:00Z" });
-  setEnv(t, "OMP_KIRO_TRANSPORT", "http");
-  setEnv(t, "OMP_KIRO_AUTH_FILE", f.authFile);
-  setEnv(t, "OMP_KIRO_MODEL_CATALOG_FILE", undefined);
+  await fixture(t, { credential: currentAuth, discovery: "automatic" });
   let schema;
   const requests = [];
   t.mock.method(globalThis, "fetch", async (url, init) => {
@@ -500,7 +531,7 @@ test("OMP off uses the selected profile's native control even for omitted effort
     schema = native;
     const h = registrationHost();
     await kiroExtension(h.pi);
-    const { config } = h.providers[0];
+    const config = h.providers.get("kiro-http");
     const start = requests.length;
     for (const options of [
       { reasoning: "high", disableReasoning: true },
@@ -520,19 +551,16 @@ test("OMP off uses the selected profile's native control even for omitted effort
 });
 
 test("the selected Kiro profile bounds output, controls display and receives OMP wire tool schemas", async (t) => {
-  const f = await fixture(t, { ...auth, expires_at: "2999-01-01T00:00:00Z" });
-  setEnv(t, "OMP_KIRO_TRANSPORT", "http");
-  setEnv(t, "OMP_KIRO_AUTH_FILE", f.authFile);
-  setEnv(t, "OMP_KIRO_MODEL_CATALOG_FILE", f.file);
+  const f = await fixture(t, { credential: currentAuth });
   const schema = { properties: {
     ...reasoningSchema.properties,
     thinking: { properties: { type: { enum: ["adaptive", "disabled"] }, display: { enum: ["summarized", "omitted"] } } },
     max_tokens: { type: "integer", minimum: 1024, maximum: 8192 },
   } };
-  await writeFile(f.file, JSON.stringify({ ...f.snapshot, models: [
+  await saveCachedKiroModels([
     { id: "cached", name: "Cached", maxTokens: 4096, contextWindow: 20000, additionalModelRequestFieldsSchema: schema },
     { id: "other", name: "Other", maxTokens: 99000, additionalModelRequestFieldsSchema: schema },
-  ] }));
+  ], f);
   const requests = [];
   t.mock.method(globalThis, "fetch", async (_url, init) => {
     requests.push(JSON.parse(init.body));
@@ -542,7 +570,7 @@ test("the selected Kiro profile bounds output, controls display and receives OMP
   });
   const h = registrationHost();
   await kiroExtension(h.pi);
-  const { config } = h.providers[0];
+  const config = h.providers.get("kiro-http");
   assert.deepEqual(config.models.map(({ maxTokens }) => maxTokens), [4096, 8192]);
   assert.equal(config.models[0].thinking.mode, "anthropic-adaptive");
   assert.equal(config.models[0].thinking.supportsDisplay, true);
@@ -565,17 +593,13 @@ test("the selected Kiro profile bounds output, controls display and receives OMP
   assert.equal(context.tools[0].parameters, parameters);
 });
 
-test("profile listing bypasses an old snapshot; kiro-http then pools every listed profile with its own schema", async (t) => {
-  const credential = { ...auth, expires_at: "2999-01-01T00:00:00Z" };
-  const f = await fixture(t, credential);
-  setEnv(t, "OMP_KIRO_TRANSPORT", "http");
-  setEnv(t, "OMP_KIRO_AUTH_FILE", f.authFile);
-  setEnv(t, "OMP_KIRO_MODEL_CATALOG_FILE", f.file);
-  await writeFile(f.file, JSON.stringify({
-    ...f.snapshot,
-    models: [{ id: "cached", name: "Cached", additionalModelRequestFieldsSchema: cachedSchema }],
-  }));
-  const nextArn = `${auth.profile_arn}-next`;
+test("manual profile selection registers the new pin; only explicit model refresh fills its cache", async (t) => {
+  const f = await fixture(t, { credential: currentAuth });
+  await saveCachedKiroModels([
+    { id: "cached", name: "Cached", additionalModelRequestFieldsSchema: cachedSchema },
+  ], f);
+  const nextArn = `${profile.arn}-next`;
+  const nextPin = "kiro-default-catalogfixturenext";
   const nextSchema = {
     properties: { output_config: { properties: { effort: { enum: ["high", "none"] } } } },
   };
@@ -584,14 +608,15 @@ test("profile listing bypasses an old snapshot; kiro-http then pools every liste
   t.mock.method(globalThis, "fetch", async (url, init) => {
     if (init.headers["x-amz-target"]?.endsWith(".ListAvailableProfiles"))
       return Response.json({ profiles: [
-        { arn: auth.profile_arn, profileName: "Original" },
+        { arn: profile.arn, profileName: profile.name },
         { arn: nextArn, profileName: "Next Profile" },
       ] });
     if (init.headers["x-amz-target"]?.endsWith(".ListAvailableModels")) {
-      discoveries.push(JSON.parse(init.body).profileArn);
+      const { profileArn } = JSON.parse(init.body);
+      discoveries.push(profileArn);
       return Response.json({ models: [
-        { modelId: "cached", additionalModelRequestFieldsSchema: nextSchema },
-        { modelId: "unrelated" },
+        { modelId: "cached", additionalModelRequestFieldsSchema: profileArn === nextArn ? nextSchema : cachedSchema },
+        { modelId: profileArn === nextArn ? "next-only" : "original-only" },
       ] });
     }
     // Usage stays unknown, which still leaves both profiles eligible.
@@ -599,43 +624,54 @@ test("profile listing bypasses an old snapshot; kiro-http then pools every liste
     requests.push(JSON.parse(init.body).additionalModelRequestFields);
     return textResponse();
   });
+  let draw = 0;
+  t.mock.method(Math, "random", () => draw);
   const h = profileCommandHost();
   await kiroExtension(h.pi);
-  const originalConfig = h.providers[0].config;
+  const originalConfig = h.providers.get("kiro-http");
   const before = await originalConfig.streamSimple(cachedModel, turnContext, { reasoning: "high" }).result();
   assert.equal(before.type, "done");
   await h.commands.get("kiro-profile").handler("Next Profile", h.ctx);
   assert.match(h.messages.at(-1).content, /Kiro profile selected/);
-  assert.match(h.messages.at(-1).content, /snapshot.*bypassed.*models\.cmd/);
-  assert.match(h.messages.at(-1).content, /all sessions sharing this managed auth store/);
+  assert.match(h.messages.at(-1).content, /Selection is persisted for this account/);
   assert.match(h.messages.at(-1).content, /kiro-http uses every listed profile/);
-  assert.deepEqual(new Set(discoveries), new Set([auth.profile_arn, nextArn]));
+  assert.equal(JSON.parse(await readAuthSnapshot(f)).profile_arn, nextArn);
   assert.equal(h.selected.length, 1);
   assert.equal(h.selected[0].id, "cached");
-  const unpinned = h.providers.findLast(({ id }) => id === "kiro-http").config;
-  assert.deepEqual(unpinned.models, []);
-  assert.equal(typeof unpinned.fetchDynamicModels, "function");
-  // Listing saved the store's two profiles, so each now also has a pinned provider.
-  assert.deepEqual(h.providers.slice(-2).map(({ id }) => id), [
-    "kiro-default-catalogfixture", "kiro-default-catalogfixturenext",
-  ]);
-  // The snapshot catalog was the old profile's; both profiles now use live schemas.
-  const after = await originalConfig.streamSimple(h.ctx.model, turnContext, { reasoning: "high" }).result();
-  assert.equal(after.type, "done");
-  assert.ok(["kiro-default-catalogfixture", "kiro-default-catalogfixturenext"].includes(after.message.kiroRoute));
+  assert.deepEqual(discoveries, []);
+  assert.deepEqual(new Set(h.providers.keys()), new Set(["kiro-http", pin, nextPin]));
+  assert.deepEqual(h.providers.get(nextPin).models, []);
+  assert.deepEqual(h.providers.get(pin).models.map(({ id }) => id), ["cached"]);
+  const pinnedModel = { ...cachedModel, provider: nextPin };
+  const missing = await h.providers.get(nextPin).streamSimple(pinnedModel, turnContext).result();
+  assert.equal(missing.type, "error");
+  assert.match(missing.error.errorMessage, /no replacement model/);
+  assert.deepEqual(discoveries, []);
+  await h.commands.get("kiro-models").handler("", h.ctx);
+  assert.match(h.messages.at(-1).content, /next-only/);
+  assert.deepEqual(discoveries.sort(), [profile.arn, nextArn]);
+  assert.deepEqual(h.providers.get("kiro-http").models.map(({ id }) => id), ["cached", "original-only", "next-only"]);
+  assert.deepEqual(h.providers.get(nextPin).models.map(({ id }) => id), ["cached", "next-only"]);
+  assert.deepEqual(h.providers.get(pin).models.map(({ id }) => id), ["cached", "original-only"]);
+  const pinned = await h.providers.get(nextPin).streamSimple(pinnedModel, turnContext, { reasoning: "high" }).result();
+  assert.equal(pinned.type, "done");
+  // Exercise both pool choices for the same model, independent of the saved selection.
+  for (const [random, route] of [[0, pin], [0.99, nextPin]]) {
+    draw = random;
+    const after = await originalConfig.streamSimple(h.ctx.model, turnContext, { reasoning: "high" }).result();
+    assert.equal(after.type, "done");
+    assert.equal(after.message.kiroRoute, route);
+  }
   assert.deepEqual(requests, [
     { reasoning: { effort: "high" } },
     { output_config: { effort: "high" } },
+    { reasoning: { effort: "high" } },
+    { output_config: { effort: "high" } },
   ]);
-  assert.equal(JSON.parse(await readFile(f.file, "utf8")).accountId, f.snapshot.accountId);
 });
 
-test("an external profile selection reaches the next kiro-http turn with that profile's schema", async (t) => {
-  const credential = { ...auth, expires_at: "2999-01-01T00:00:00Z" };
-  const f = await fixture(t, credential);
-  setEnv(t, "OMP_KIRO_TRANSPORT", "http");
-  setEnv(t, "OMP_KIRO_AUTH_FILE", f.authFile);
-  setEnv(t, "OMP_KIRO_MODEL_CATALOG_FILE", undefined);
+test("an external assignment change reaches the next pooled turn with that profile's schema", async (t) => {
+  const f = await fixture(t, { credential: currentAuth, discovery: "automatic" });
   const nextSchema = {
     properties: { output_config: { properties: { effort: { enum: ["high", "none"] } } } },
   };
@@ -654,15 +690,20 @@ test("an external profile selection reaches the next kiro-http turn with that pr
   });
   const h = profileCommandHost();
   await kiroExtension(h.pi);
-  const { config } = h.providers[0];
+  const config = h.providers.get("kiro-http");
   assert.equal((await config.streamSimple(cachedModel, turnContext, { reasoning: "high" }).result()).type, "done");
-  const external = `${auth.profile_arn}-external`;
-  await saveKiroAuth({ ...credential, profile_arn: external }, { authFile: f.authFile });
+  const external = `${profile.arn}-external`;
+  assert.ok(await saveProfileCatalog([{ arn: external, name: "External" }], {
+    authFile: f.authFile, credential: currentAuth,
+  }));
+  const stale = await h.providers.get(pin).streamSimple({ ...cachedModel, provider: pin }, turnContext).result();
+  assert.equal(stale.type, "error");
+  assert.match(stale.error.errorMessage, /not assigned or listed/);
   const next = await config.streamSimple(cachedModel, turnContext, { reasoning: "high" }).result();
   assert.equal(next.type, "done");
   assert.equal(next.message.kiroRoute, "kiro-default-catalogfixtureexternal");
   assert.deepEqual(requests.map((request) => [request.profileArn, request.additionalModelRequestFields]), [
-    [auth.profile_arn, { reasoning: { effort: "high" } }],
+    [profile.arn, { reasoning: { effort: "high" } }],
     [external, { output_config: { effort: "high" } }],
   ]);
   assert.equal(discoveries, 2);
@@ -697,10 +738,7 @@ function partialResponse(frames, { hang = false } = {}) {
 }
 
 async function reasoningProvider(t, responses, { maxAttempts = "3", contextWindow } = {}) {
-  const f = await fixture(t, { ...auth, expires_at: "2999-01-01T00:00:00Z" });
-  setEnv(t, "OMP_KIRO_TRANSPORT", "http");
-  setEnv(t, "OMP_KIRO_AUTH_FILE", f.authFile);
-  setEnv(t, "OMP_KIRO_MODEL_CATALOG_FILE", undefined);
+  await fixture(t, { credential: currentAuth, discovery: "automatic" });
   setEnv(t, "OMP_KIRO_HTTP_MAX_ATTEMPTS", maxAttempts);
   setEnv(t, "OMP_KIRO_HTTP_RETRY_BASE_MS", "0");
   const requests = [];
@@ -714,7 +752,7 @@ async function reasoningProvider(t, responses, { maxAttempts = "3", contextWindo
   await kiroExtension(h.pi);
   return {
     requests,
-    stream: (context, options) => h.providers[0].config.streamSimple({ ...cachedModel, contextWindow }, context, options),
+    stream: (context, options) => h.providers.get("kiro-http").streamSimple({ ...cachedModel, contextWindow }, context, options),
   };
 }
 
@@ -944,24 +982,24 @@ test("ordinary answer tags and orphan signatures never manufacture thinking outp
   ]);
 });
 
-test("offline API-key snapshots retain image capability and bind the key and region", async (t) => {
-  const key = { kind: "api-key", provider: "api-key", access_token: "ksk_fixture-key", region: "eu-central-1" };
-  const f = await fixture(t, key);
+test("a lone API key publishes its image capabilities offline and binds the cache to the key and region", async (t) => {
   noNetwork(t);
-  setEnv(t, "OMP_KIRO_TRANSPORT", "http");
-  setEnv(t, "OMP_KIRO_AUTH_FILE", f.authFile);
-  setEnv(t, "OMP_KIRO_MODEL_CATALOG_FILE", f.file);
-  setEnv(t, "KIRO_API_KEY", undefined);
-  for (const changed of [{ ...key, region: "us-east-1" }, { ...key, access_token: "ksk_other-key" }])
-    await assert.rejects(readKiroModelCatalog(f.file, { auth: changed }), /different managed account/);
-  const rows = [
+  const key = { kind: "api-key", provider: "api-key", access_token: "ksk_fixture-key", region: "eu-central-1" };
+  const f = await fixture(t, { credential: key });
+  await saveCachedKiroModels([
     { ...models[0], supportedInputTypes: ["TEXT", "IMAGE"] },
     { ...models[1], supportedInputTypes: ["TEXT"] },
-  ];
-  await writeFile(f.file, JSON.stringify({ ...f.snapshot, models: rows }));
+  ], f);
   const h = registrationHost();
   await kiroExtension(h.pi);
-  assert.deepEqual(h.providers[0].config.models.map((model) => model.input), [["text", "image"], ["text"]]);
+  assert.deepEqual(new Set(h.providers.keys()), new Set(["kiro-http", "kiro-default-key"]));
+  for (const config of h.providers.values())
+    assert.deepEqual(config.models.map((model) => model.input), [["text", "image"], ["text"]]);
+  for (const changed of [{ ...key, region: "us-east-1" }, { ...key, access_token: "ksk_other-key" }]) {
+    await saveKiroAuth(changed, f);
+    assert.equal(await readCachedKiroModels(f), undefined);
+    await assert.rejects(saveCachedKiroModels([], f), { code: "credential_changed" });
+  }
 });
 
 test("Kiro HTTP 429 overflow reaches OMP as an overflow error without rate-limit replay cues", async (t) => {
@@ -1043,20 +1081,21 @@ test("an image HTTP 413 reaches OMP as a payload rejection without fuzzy overflo
   assert.equal(p.requests.length, 1);
 });
 
-test("a disabled default account does not load its old snapshot or hide commands", async (t) => {
-  const f = await fixture(t, { ...auth, disabled: "invalid_grant" });
+test("a disabled default login does not expose cached models or hide commands", async (t) => {
   noNetwork(t);
-  setEnv(t, "OMP_KIRO_TRANSPORT", "http");
-  setEnv(t, "OMP_KIRO_AUTH_FILE", f.authFile);
-  setEnv(t, "OMP_KIRO_MODEL_CATALOG_FILE", f.file);
-  setEnv(t, "KIRO_API_KEY", undefined);
+  const f = await fixture(t);
+  await saveCachedKiroModels(models, f);
+  await saveKiroAuth({ ...auth, disabled: "invalid_grant" }, f);
+  assert.equal(await readCachedKiroModels(f), undefined);
   const h = profileCommandHost();
   await kiroExtension(h.pi);
-  assert.deepEqual(h.providers[0].config.models, []);
-  assert.equal(h.providers[0].config.fetchDynamicModels, undefined);
+  assert.deepEqual([...h.providers.keys()], ["kiro-http"]);
+  const config = h.providers.get("kiro-http");
+  assert.deepEqual(config.models, []);
+  assert.equal(config.fetchDynamicModels, undefined);
   await h.commands.get("kiro-status").handler("", h.ctx);
   assert.match(h.messages[0].content, /signed in; sign in again/);
-  const result = await h.providers[0].config.streamSimple(cachedModel, turnContext).result();
+  const result = await config.streamSimple(cachedModel, turnContext).result();
   assert.equal(result.type, "error");
-  assert.match(result.error.errorMessage, /sign in again/);
+  assert.match(result.error.errorMessage, /No usable Kiro account profile/);
 });

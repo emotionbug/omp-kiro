@@ -8,7 +8,7 @@ import {
   authFilePath,
   getKiroAuthStatus,
   importCliAuth,
-  loadKiroAuth,
+  listKiroAccounts,
   logoutKiroAuth,
   readAuthSnapshot,
   resolveKiroApiKeyCredential,
@@ -22,10 +22,8 @@ import { executeKiroQuery } from "./server/commands.mjs";
 import {
   DEFAULT_ACCOUNT,
   kiroAccountTargets,
-  kiroAccountAuthFile,
   kiroTargetProvider,
-  listKiroAccounts,
-  pinnedKiroTargets,
+  validateKiroAccount,
 } from "./server/accounts.mjs";
 import { createUsageCache, kiroUsageCacheFile } from "./server/usage-cache.mjs";
 
@@ -55,16 +53,14 @@ Storage options:
   --account <name>      Account to use. login and auth import-cli ask for it in a
                         terminal and require it otherwise; models includes all
                         accounts unless scoped; other commands default to default
-  --auth-file <path>    Default plugin SQLite file (or OMP_KIRO_AUTH_FILE)
+  --auth-file <path>    Shared account database (or OMP_KIRO_AUTH_FILE)
   --database <path>     Source CLI SQLite file for auth import-cli only
   --json                Machine-readable accounts, models, auth status, profiles or profile
   --omp-json            With models only: print the flat OMP model list for a host callback
 
-Each login is an account: the default store or accounts/<name>.sqlite3 beside
-it. kiro-http/<model> uses every signed-in account profile, giving each session
-a random one with remaining credits. Once a named account exists, or one account
-has several profiles, every account profile also gets its own OMP model provider
-(kiro-<account>-<profile id>/<model>) so a session can pin it.
+All accounts share one accounts.sqlite3 database. kiro-http/<model> chooses
+a signed-in profile with remaining credits. Every usable profile also has
+a dedicated provider (kiro-<account>-<profile id>/<model>).
 
 No browser is launched automatically. Open the displayed authorization link on
 any device for the default device flow. Passwords and tokens are never requested
@@ -103,7 +99,7 @@ async function requestAccount() {
   terminal.on("SIGINT", () => controller.abort(new DOMException("Authentication cancelled", "AbortError")));
   try {
     return (await terminal.question(
-      "Account name for this login (1–32 lowercase letters, digits or inner hyphens; \"default\" is the default store): ",
+      "Account name for this login (1–32 lowercase letters, digits or inner hyphens): ",
       { signal: controller.signal },
     )).trim();
   } finally {
@@ -184,21 +180,18 @@ export async function runAuthCli(argv = process.argv.slice(2)) {
     throw new Error("--profile is supported only for login, models or auth profile.");
   if (values.account !== undefined && command === "accounts")
     throw new Error("accounts lists every account; --account selects one for the other commands.");
-  const defaultAuthFile = values["auth-file"] ? resolve(values["auth-file"]) : authFilePath();
+  const authFile = authFilePath(values["auth-file"] ? resolve(values["auth-file"]) : undefined);
   const signsIn = command === "login" || command === "auth import-cli";
-  const account = values.account ?? (signsIn ? await requestAccount() : DEFAULT_ACCOUNT);
-  const authFile = kiroAccountAuthFile(account, { authFile: defaultAuthFile });
-  const useEnv = account === DEFAULT_ACCOUNT && defaultAuthFile === authFilePath();
-  const authOptions = { authFile, useEnv };
+  const account = validateKiroAccount(values.account ?? (signsIn ? await requestAccount() : DEFAULT_ACCOUNT));
+  const useEnv = account === DEFAULT_ACCOUNT && authFile === authFilePath();
+  const authOptions = { authFile, account, useEnv };
   if (command === "accounts") {
     if (values.json) {
-      const accounts = await listKiroAccounts({ authFile: defaultAuthFile });
+      const accounts = await listKiroAccounts({ authFile });
       const { targets, collisions } = kiroAccountTargets(accounts);
-      const pinned = new Set(pinnedKiroTargets(targets).map((target) => target.provider));
-      console.log(JSON.stringify({
-        accounts, targets: targets.map((target) => ({ ...target, pinned: pinned.has(target.provider) })), collisions,
-      }));
-    } else console.log((await executeKiroQuery("kiro-accounts", "", { authFile: defaultAuthFile })).text);
+      for (const target of targets) target.pinned = true;
+      console.log(JSON.stringify({ accounts, targets, collisions }));
+    } else console.log((await executeKiroQuery("kiro-accounts", "", { authFile })).text);
     return;
   }
   if (command === "auth status") {
@@ -213,8 +206,9 @@ export async function runAuthCli(argv = process.argv.slice(2)) {
     return;
   }
   if (command === "auth logout") {
-    await logoutKiroAuth({ authFile });
-    console.log("Plugin login removed. Kiro CLI login was not changed.");
+    await logoutKiroAuth({ authFile, account });
+    await forgetUsage(authFile, account);
+    console.log(`Plugin login removed for ${account}. Kiro CLI login was not changed.`);
     if (useEnv && process.env.KIRO_API_KEY) console.log("Unset KIRO_API_KEY to stop using the environment key.");
     return;
   }
@@ -237,7 +231,7 @@ export async function runAuthCli(argv = process.argv.slice(2)) {
     const signal = controller.signal;
     if (command === "models") {
       const catalog = await refreshManagedKiroCatalog({
-        authFile: defaultAuthFile, account: values.account, profile: values.profile, signal,
+        authFile, account: values.account, profile: values.profile, signal,
       });
       if (values["omp-json"]) {
         console.log(JSON.stringify(catalog.providers.flatMap(({ provider, models }) =>
@@ -282,23 +276,21 @@ export async function runAuthCli(argv = process.argv.slice(2)) {
       else {
         console.log(profile.apiKey ? "Kiro API keys have no profiles." : `Selected Kiro profile: ${JSON.stringify(profile.arn)}`);
         if (values.profile)
-          console.log("Applies to all sessions sharing this auth store. Refresh the Kiro model catalog in other sessions before their next turn.");
+          console.log("Saved for this account. Pinned models and the kiro-http pool do not change selection.");
       }
       return;
     }
     if (command === "auth import-cli") {
       await importCliAuth({
-        authFile,
-        signal,
+        authFile, account, signal,
         ...(values.database ? { databasePath: resolve(values.database) } : {}),
       });
-      await forgetUsage(defaultAuthFile, account);
-      console.log(
-        `CLI social login imported into ${authFile}; the source database was not changed.`,
-      );
+      await forgetUsage(authFile, account);
+      console.log(`CLI social login imported as ${account} into ${authFile}; the source database was not changed.`);
+      console.log(`Run omp-kiro models --account ${account} to sync its profiles and models.`);
       return;
     }
-    const expectedRaw = await readAuthSnapshot({ authFile, signal });
+    const expectedRaw = await readAuthSnapshot({ authFile, account, signal });
     const provider = values.provider;
     let credential;
     if (provider === "api-key") {
@@ -331,59 +323,33 @@ export async function runAuthCli(argv = process.argv.slice(2)) {
       throw new Error(
         "Unsupported provider; choose google, github, builder-id, identity-center, or api-key.",
       );
-    await saveKiroAuth(credential, { authFile, expectedRaw, signal, replacesLogin: true });
-    await forgetUsage(defaultAuthFile, account);
+    delete credential.profile_arn;
+    await saveKiroAuth(credential, { authFile, account, expectedRaw, signal, replacesLogin: true });
+    await forgetUsage(authFile, account);
+    console.log(`Authenticated ${credential.provider} as ${account}. Credentials saved to ${authFile}.`);
+    if (authFile !== authFilePath()) console.log(`For this store, set OMP_KIRO_AUTH_FILE to ${authFile}.`);
+    if (useEnv && process.env.KIRO_API_KEY)
+      console.log("KIRO_API_KEY takes precedence over the saved default. Unset it to use this login.");
     if (provider === "api-key") {
-      console.log(`Authenticated API key. Credentials saved to ${authFile}.`);
-      if (account === DEFAULT_ACCOUNT) {
-        if (useEnv && process.env.KIRO_API_KEY)
-          console.log("KIRO_API_KEY takes precedence over the saved default. Unset it to use this key.");
-        console.log(`For this store, set OMP_KIRO_AUTH_FILE to ${authFile}.`);
-        console.log("Use: omp --model kiro-http/auto");
-      } else {
-        console.log(`Named accounts are found beside ${defaultAuthFile}; OMP and Passession must use that same default store.`);
-        console.log(`Use: omp --model kiro-http/auto to share every signed-in account, or ${kiroTargetProvider(account, null, "api-key")}/auto for this one.`);
-      }
-      return;
-    }
-    let unselected = false;
-    try {
-      await loadKiroAuth({
-        authFile, signal, profileArn: values.profile, useEnv: false,
-        expectedCredential: { ...credential, profile_arn: undefined },
-      });
-    } catch (error) {
-      // An ambiguous or incomplete list leaves the saved login unselected.
-      if (values.profile || !error.profiles) throw error;
-      console.log(error.message);
-      unselected = true;
-    }
-    console.log(`Authenticated ${credential.provider}. Credentials saved to ${authFile}.`);
-    try {
-      const catalog = await listKiroProfiles({ authFile, signal, useEnv: false });
-      if (!catalog.complete)
-        console.log("Profile lookup was incomplete; some profiles may be missing. The saved catalog was not replaced.");
-    } catch (error) {
-      signal.throwIfAborted();
-      if (error?.code === "credential_changed") throw error;
-      console.log(`Profiles could not be listed; run omp-kiro auth profiles --account ${account} to name its model providers.`);
-    }
-    const { targets } = kiroAccountTargets(await listKiroAccounts({ authFile: defaultAuthFile }));
-    const pins = pinnedKiroTargets(targets).filter((target) => target.account === account);
-    for (const target of pins)
-      console.log(`Model provider: ${target.provider}/… — ${JSON.stringify(target.name)}`);
-    if (account === DEFAULT_ACCOUNT) {
-      console.log(`For this store, set OMP_KIRO_AUTH_FILE to ${authFile}.`);
-      if (useEnv && process.env.KIRO_API_KEY)
-        console.log("KIRO_API_KEY takes precedence over the saved default. Unset it to use this login.");
-      if (unselected)
-        console.log("No profile was selected: select an assigned ARN for kiro-http, or run omp-kiro accounts to see available pinned providers and collisions.");
-      else console.log("Use: omp --model kiro-http/auto (every signed-in account profile)");
+      console.log(`Use: omp --model ${kiroTargetProvider(account, null, "api-key")}/auto`);
     } else {
-      console.log(`Named accounts are found beside ${defaultAuthFile}; OMP and Passession must use that same default store.`);
-      console.log("Use: omp --model kiro-http/auto to share every signed-in account profile.");
-      if (pins.length) console.log(`Or pin this account: omp --model ${pins[0].provider}/auto`);
+      const options = { authFile, account, signal, useEnv: false, expectedCredential: credential };
+      if (values.profile) await selectKiroProfile(values.profile, options);
+      else {
+        try {
+          const { complete } = await listKiroProfiles(options);
+          if (!complete) console.log(`Incomplete profile list; retry with omp-kiro auth profiles --account ${account}.`);
+        } catch (error) {
+          signal.throwIfAborted();
+          if (error?.code === "credential_changed") throw error;
+          console.log(`Profiles could not be listed; retry with omp-kiro auth profiles --account ${account}.`);
+        }
+      }
+      const { targets } = kiroAccountTargets(await listKiroAccounts({ authFile, useEnv: false }));
+      for (const target of targets)
+        if (target.account === account) console.log(`Model provider: ${target.provider}/… — ${JSON.stringify(target.name)}`);
     }
+    console.log("Use: omp --model kiro-http/auto to share every signed-in account profile.");
   } finally {
     clearTimeout(timer);
     process.removeListener("SIGINT", abort);
@@ -392,8 +358,8 @@ export async function runAuthCli(argv = process.argv.slice(2)) {
 }
 
 // A new login must not inherit the replaced login's cached refusal.
-async function forgetUsage(defaultAuthFile, account) {
-  await createUsageCache({ file: kiroUsageCacheFile(defaultAuthFile) }).forget(`${account}:`);
+async function forgetUsage(authFile, account) {
+  await createUsageCache({ file: kiroUsageCacheFile(authFile) }).forget(`${account}:`);
 }
 
 const entrypoint = process.argv[1];

@@ -25,9 +25,8 @@ export function parseKiroProfileArn(arn) {
 export function kiroEndpoint(auth, service = "runtime") {
   const profileRegion = parseKiroProfileArn(auth.profile_arn)?.region;
   const regions = kiroProfileRegions(auth);
-  const region = auth.kind === "api-key" ? auth.region : profileRegion ?? regions[0];
-  if (auth.kind === "api-key" ? !isKiroRegion(region) :
-    (auth.profile_arn && !profileRegion) || !regions.includes(region)) {
+  const region = auth.kind === "api-key" ? auth.region : profileRegion;
+  if (auth.kind === "api-key" ? !isKiroRegion(region) : !regions.includes(region)) {
     throw new Error("Kiro HTTP does not support this account profile region.");
   }
   return `https://${service}.${region}.kiro.dev/`;

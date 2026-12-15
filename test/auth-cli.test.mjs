@@ -6,7 +6,6 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { test } from "node:test";
-import { kiroAccountAuthFile } from "../server/accounts.mjs";
 import { readCachedKiroModels, readKiroAuth, saveKiroAuth } from "../server/auth.mjs";
 const run = promisify(execFile);
 const entry = fileURLToPath(new URL("../auth-cli.mjs", import.meta.url));
@@ -14,7 +13,7 @@ const entry = fileURLToPath(new URL("../auth-cli.mjs", import.meta.url));
 test("standalone status and logout use the selected store without a Kiro executable", async (t) => {
   const directory = await mkdtemp(join(tmpdir(), "omp-kiro-auth-cli-"));
   t.after(() => rm(directory, { recursive: true, force: true }));
-  const authFile = join(directory, "auth.sqlite3");
+  const authFile = join(directory, "accounts.sqlite3");
   const credential = {
     kind: "social",
     provider: "google",
@@ -52,7 +51,7 @@ test("standalone status and logout use the selected store without a Kiro executa
 test("a new machine reports signed-out status without creating credential data", async (t) => {
   const directory = await mkdtemp(join(tmpdir(), "omp-kiro-auth-empty-"));
   t.after(() => rm(directory, { recursive: true, force: true }));
-  const authFile = join(directory, "new-machine", "auth.sqlite3");
+  const authFile = join(directory, "new-machine", "accounts.sqlite3");
   const result = await run(
     process.execPath,
     [entry, "auth", "status", "--auth-file", authFile, "--json"],
@@ -82,7 +81,7 @@ test(
 test("standalone API-key login reads stdin and never prints the key", async (t) => {
   const directory = await mkdtemp(join(tmpdir(), "omp-kiro-api-key-"));
   t.after(() => rm(directory, { recursive: true, force: true }));
-  const authFile = join(directory, "auth.sqlite3");
+  const authFile = join(directory, "accounts.sqlite3");
   const env = { ...process.env, KIRO_API_KEY: "", KIRO_API_REGION: "eu-central-1" };
   const preload = "data:text/javascript,globalThis.fetch=()=>{throw new Error('unexpected request')}";
   const key = "ksk_fixture-not-a-real-key";
@@ -94,8 +93,7 @@ test("standalone API-key login reads stdin and never prints the key", async (t) 
   const output = stdout + stderr;
   assert.ok(!output.includes(key));
   assert.match(output, /kiro-work-key\/auto/);
-  const workFile = join(directory, "accounts", "work.sqlite3");
-  assert.deepEqual(await readKiroAuth({ authFile: workFile }), {
+  assert.deepEqual(await readKiroAuth({ authFile, account: "work" }), {
     kind: "api-key", provider: "api-key", access_token: key, region: "us-east-1",
   });
   const options = { env, timeout: 10000 };
@@ -114,7 +112,7 @@ test("standalone API-key login reads stdin and never prints the key", async (t) 
 test("login outside a terminal requires an account name and writes nothing", async (t) => {
   const directory = await mkdtemp(join(tmpdir(), "omp-kiro-login-account-"));
   t.after(() => rm(directory, { recursive: true, force: true }));
-  const authFile = join(directory, "auth.sqlite3");
+  const authFile = join(directory, "accounts.sqlite3");
   const preload = "data:text/javascript,globalThis.fetch=()=>{throw new Error('unexpected request')}";
   const env = { ...process.env, KIRO_API_KEY: "" };
   for (const command of [["login", "--provider", "api-key"], ["auth", "import-cli"]]) {
@@ -132,8 +130,7 @@ test("login outside a terminal requires an account name and writes nothing", asy
 test("standalone live refresh writes per-profile cache and offers scoped and OMP-shaped JSON", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "omp-kiro-cli-models-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
-  const authFile = join(dir, "auth.sqlite3");
-  const workFile = kiroAccountAuthFile("work", { authFile });
+  const authFile = join(dir, "accounts.sqlite3");
   const arn = "arn:aws:codewhisperer:eu-central-1:123456789012:profile/CLI-Work";
   const key = "stored-refresh-never-echo";
   const env = { ...process.env, OMP_KIRO_AUTH_FILE: authFile, OMP_KIRO_DISCOVERY: "manual", KIRO_API_KEY: "" };
@@ -144,7 +141,7 @@ test("standalone live refresh writes per-profile cache and offers scoped and OMP
   await saveKiroAuth({
     kind: "social", provider: "github", profile_arn: arn, access_token: "stored-access-never-echo",
     refresh_token: key, expires_at: "2999-01-01T00:00:00Z",
-  }, { authFile: workFile, replacesLogin: true, profiles: [{ arn, name: "Work team" }] });
+  }, { authFile, account: "work", replacesLogin: true, profiles: [{ arn, name: "Work team" }] });
   const preload = "data:text/javascript," + encodeURIComponent(`
     globalThis.fetch = async (url, request) => {
       if (new URL(url).hostname !== "management.eu-central-1.kiro.dev" ||
@@ -158,7 +155,7 @@ test("standalone live refresh writes per-profile cache and offers scoped and OMP
   assert.equal(account, "work");
   assert.deepEqual(providers.map(({ provider, models }) => [provider, models[0].id]),
     [["kiro-work-cliwork", "service/model"]]);
-  const cached = await readCachedKiroModels({ authFile: workFile, profileArn: arn });
+  const cached = await readCachedKiroModels({ authFile, account: "work", profileArn: arn });
   assert.deepEqual(cached, [{ id: "service/model", name: "Actual model" }]);
   const native = JSON.parse((await refresh(preload, "--omp-json")).stdout);
   assert.deepEqual(native.map(({ provider, id, api }) => [provider, id, api]),

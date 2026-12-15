@@ -11,6 +11,7 @@ import {
   getKiroAuthStatus,
   importCliAuth,
   loadKiroAuth,
+  loadKiroServiceAuth,
   logoutKiroAuth,
   pinnedKiroAuth,
   queryKiroProfiles,
@@ -23,6 +24,7 @@ import {
   saveProfileCatalog,
 } from "../server/auth.mjs";
 import { createHttpTransport, discoverHttpModels } from "../server/http.mjs";
+import { listKiroProfiles, selectKiroProfile } from "../server/profiles.mjs";
 
 async function sqlite(path) {
   if (process.versions.bun) {
@@ -45,7 +47,7 @@ const original = {
 async function fixture(t, record = original) {
   const directory = await mkdtemp(join(tmpdir(), "omp-kiro-managed-auth-"));
   t.after(() => rm(directory, { recursive: true, force: true }));
-  const authFile = join(directory, "private", "auth.sqlite3");
+  const authFile = join(directory, "private", "accounts.sqlite3");
   if (record) await saveKiroAuth(record, { authFile });
   return {
     authFile,
@@ -64,9 +66,9 @@ async function withDatabase(authFile, operation) {
   }
 }
 
-function leaseRow(authFile) {
+function leaseRow(authFile, account = "default") {
   return withDatabase(authFile, (db) =>
-    db.prepare("SELECT value FROM credentials WHERE id = ?").get("refresh_lease")?.value ?? null);
+    db.prepare("SELECT value FROM credentials WHERE account = ? AND id = ?").get(account, "refresh_lease")?.value ?? null);
 }
 
 // No fixture contains a real account credential or contacts a real provider.
@@ -213,8 +215,8 @@ test("a refresh lease held by a different process is honored and cleaned up", { 
 test("a renewed cross-process refresh lease outlives a waiter's original deadline and allows cancellation", async (t) => {
   const f = await fixture(t);
   const setLease = (expiresAt) => withDatabase(f.authFile, (db) => db.prepare(
-    "INSERT OR REPLACE INTO credentials (id, value) VALUES (?, ?)",
-  ).run("refresh_lease", JSON.stringify({ owner: "another-process", expiresAt })));
+    "INSERT OR REPLACE INTO credentials (account, id, value) VALUES (?, ?, ?)",
+  ).run("default", "refresh_lease", JSON.stringify({ owner: "another-process", expiresAt })));
   await setLease(Date.now() + 30_000);
   const realNow = performance.now.bind(performance);
   let elapsed = 0;
@@ -237,8 +239,12 @@ test("a renewed cross-process refresh lease outlives a waiter's original deadlin
 
 test("an expired lease can be taken over, and a failed exchange releases it", async (t) => {
   const f = await fixture(t);
-  await withDatabase(f.authFile, (db) => db.prepare("INSERT INTO credentials (id, value) VALUES (?, ?)")
-    .run("refresh_lease", JSON.stringify({ owner: "stale-owner", expiresAt: Date.now() - 1 })));
+  const otherLease = JSON.stringify({ owner: "other-owner", expiresAt: Date.now() + 30_000 });
+  await withDatabase(f.authFile, (db) => {
+    const insert = db.prepare("INSERT INTO credentials (account, id, value) VALUES (?, ?, ?)");
+    insert.run("default", "refresh_lease", JSON.stringify({ owner: "stale-owner", expiresAt: Date.now() - 1 }));
+    insert.run("work", "refresh_lease", otherLease);
+  });
   let owner;
   await assert.rejects(loadKiroAuth({
     authFile: f.authFile, now,
@@ -250,6 +256,7 @@ test("an expired lease can be taken over, and a failed exchange releases it", as
   assert.notEqual(owner, "stale-owner");
   assert.equal(typeof owner, "string");
   assert.equal(await leaseRow(f.authFile), null);
+  assert.equal(await leaseRow(f.authFile, "work"), otherLease);
   assert.deepEqual(await f.read(), original);
 });
 
@@ -260,7 +267,7 @@ test("login replacement and logout both roll back if clearing the old profile ca
   });
   const catalog = await readProfileCatalog({ authFile: f.authFile });
   await withDatabase(f.authFile, (db) => db.exec(`
-    CREATE TRIGGER block_catalog_delete BEFORE DELETE ON credentials WHEN old.id = 'profiles'
+    CREATE TRIGGER block_catalog_delete BEFORE DELETE ON credentials WHEN old.account = 'default' AND old.id = 'profiles'
     BEGIN SELECT RAISE(ABORT, 'catalog deletion failed'); END;
   `));
   const replacement = { ...original, access_token: "new-login" };
@@ -278,8 +285,8 @@ test("an old lease owner cannot commit a refresh or remove a different owner's l
   await assert.rejects(loadKiroAuth({
     authFile: f.authFile, now,
     fetchImpl: async () => {
-      await withDatabase(f.authFile, (db) => db.prepare("UPDATE credentials SET value = ? WHERE id = ?")
-        .run(nextOwner, "refresh_lease"));
+      await withDatabase(f.authFile, (db) => db.prepare("UPDATE credentials SET value = ? WHERE account = ? AND id = ?")
+        .run(nextOwner, "default", "refresh_lease"));
       return Response.json({ accessToken: "stale-result", expiresIn: 3600 });
     },
   }), { code: "credential_changed" });
@@ -481,7 +488,7 @@ test(
   },
 );
 
-test("explicit CLI import copies credentials without changing the CLI database", async (t) => {
+test("explicit CLI import copies credentials but not the CLI profile selection and leaves the source unchanged", async (t) => {
   const f = await fixture(t, null);
   const source = join(f.directory, "cli.sqlite3");
   const db = await sqlite(source);
@@ -491,7 +498,10 @@ test("explicit CLI import copies credentials without changing the CLI database",
   const raw = JSON.stringify(cli);
   db.prepare("INSERT INTO auth_kv VALUES (?,?)").run("kirocli:social:token", raw);
   await importCliAuth({ databasePath: source, authFile: f.authFile });
-  assert.deepEqual(await f.read(), original);
+  const imported = { ...original };
+  delete imported.profile_arn;
+  assert.deepEqual(await f.read(), imported);
+  assert.equal(await readProfileCatalog({ authFile: f.authFile }), null);
   assert.equal(
     db.prepare("SELECT value FROM auth_kv WHERE key=?").get("kirocli:social:token").value,
     raw,
@@ -501,7 +511,7 @@ test("explicit CLI import copies credentials without changing the CLI database",
 
 test("an empty interrupted store can be initialized by a new login", async (t) => {
   const f = await fixture(t, null);
-  const source = join(f.directory, "empty.sqlite3");
+  const source = join(f.directory, "accounts.sqlite3");
   await writeFile(source, "");
   assert.equal(await readAuthSnapshot({ authFile: source }), null);
   await saveKiroAuth(original, { authFile: source, expectedRaw: null });
@@ -570,7 +580,7 @@ test("an outage cannot silently adopt an independent login without a profile ARN
   };
   await f.replace(replacement);
   await assert.rejects(refreshExpiredKiroAuth(previous, {
-    authFile: f.authFile, now,
+    authFile: f.authFile, now, authProvider: loadKiroAuth,
     fetchImpl: async () => assert.fail("must not refresh the independent login"),
   }), /login or region changed/);
   assert.deepEqual(await f.read(), replacement);
@@ -587,9 +597,10 @@ function unresolvedOidc() {
 }
 const assignedProfile = original.profile_arn;
 
-test("IAM model discovery resolves and persists its Kiro profile independently of the SSO issuer region", async (t) => {
-  const f = await fixture(t, unresolvedOidc());
-  let profileCalls = 0;
+test("IAM model discovery uses the explicitly selected profile region, not the SSO issuer region", async (t) => {
+  const credential = unresolvedOidc();
+  const f = await fixture(t, credential);
+  let profileCalls = 0, modelCalls = 0;
   const fetchImpl = async (url, request) => {
     if (request.headers["x-amz-target"].endsWith(".ListAvailableProfiles")) {
       profileCalls++;
@@ -598,65 +609,73 @@ test("IAM model discovery resolves and persists its Kiro profile independently o
       return Response.json({ profiles: url === "https://management.us-east-1.kiro.dev/"
         ? [{ arn: assignedProfile, profileName: "Team" }] : [] });
     }
-    const input = JSON.parse(request.body);
-    if (input.profileArn !== assignedProfile)
-      return Response.json({ message: "Invalid profileArn" }, { status: 400 });
+    modelCalls++;
+    assert.equal(String(url), "https://management.us-east-1.kiro.dev/");
+    assert.equal(JSON.parse(request.body).profileArn, assignedProfile);
     return Response.json({ models: [
       { modelId: "auto" }, { modelId: "claude-opus-5.5", tokenLimits: { maxInputTokens: 1000000 } },
     ] });
   };
-  const authProvider = (options) => loadKiroAuth({ ...options, authFile: f.authFile, now });
+  const authProvider = (options) => loadKiroServiceAuth({ ...options, authFile: f.authFile, now });
   const options = { fetchImpl, authProvider };
+  await assert.rejects(discoverHttpModels(options), { code: "profile_unavailable" });
+  assert.equal(profileCalls, 0);
+  assert.equal(modelCalls, 0);
+  await selectKiroProfile(assignedProfile, { authFile: f.authFile, now, fetchImpl });
   assert.deepEqual((await discoverHttpModels(options)).map((m) => m.id), ["auto", "claude-opus-5.5"]);
   assert.deepEqual((await discoverHttpModels(options)).map((m) => m.id), ["auto", "claude-opus-5.5"]);
   assert.equal(profileCalls, 2);
-  assert.deepEqual(await f.read(), { ...unresolvedOidc(), profile_arn: assignedProfile });
+  assert.equal(modelCalls, 2);
+  assert.deepEqual(await f.read(), { ...credential, profile_arn: assignedProfile });
 });
 
-test("parallel metadata requests share one initial profile lookup", async (t) => {
-  const f = await fixture(t, unresolvedOidc());
-  const started = Promise.withResolvers(), release = Promise.withResolvers();
-  let calls = 0;
+test("metadata loads never choose a profile, even with a single complete assignment", async (t) => {
+  const credential = unresolvedOidc();
+  const f = await fixture(t, credential);
   const options = {
     authFile: f.authFile, now,
-    fetchImpl: async () => {
-      calls++;
-      started.resolve();
-      await release.promise;
-      return Response.json({ profiles: [{ arn: assignedProfile }] });
-    },
+    fetchImpl: async () => assert.fail("loading a fresh credential must not query profiles"),
   };
-  const first = loadKiroAuth(options);
-  await started.promise;
-  const second = loadKiroAuth(options);
-  release.resolve();
-  const values = await Promise.all([first, second]);
-  assert.equal(calls, 2);
-  assert.deepEqual(values[0], values[1]);
-  assert.equal(values[0].profile_arn, assignedProfile);
+  const pin = pinnedKiroAuth({ authFile: f.authFile, profileArn: assignedProfile });
+  await assert.rejects(pin(options), { code: "profile_unavailable" });
+  await saveProfileCatalog([{ arn: assignedProfile, name: "Team" }], { authFile: f.authFile, credential });
+  const values = await Promise.all([loadKiroAuth(options), loadKiroAuth(options)]);
+  assert.deepEqual(values, [credential, credential]);
+  await assert.rejects(loadKiroServiceAuth(options), { code: "profile_unavailable" });
+  assert.deepEqual(await pin(options), { ...credential, profile_arn: assignedProfile });
+  assert.deepEqual(await f.read(), credential);
 });
 
-test("an identical profile commit from another process is accepted without replacing it", async (t) => {
-  const credential = unresolvedOidc();
-  const resolved = { ...credential, profile_arn: assignedProfile };
+test("a stored selection cannot substitute for a missing, empty, or changed account catalog", async (t) => {
+  const credential = { ...unresolvedOidc(), profile_arn: assignedProfile };
   const f = await fixture(t, credential);
-  const result = await loadKiroAuth({
+  const options = {
     authFile: f.authFile, now,
-    fetchImpl: async (url) => {
-      if (url !== "https://management.us-east-1.kiro.dev/") return Response.json({ profiles: [] });
-      await f.replace(resolved);
-      return Response.json({ profiles: [{ arn: assignedProfile }] });
-    },
+    fetchImpl: async () => assert.fail("route checks must be local"),
+  };
+  const pin = pinnedKiroAuth({ authFile: f.authFile, profileArn: assignedProfile });
+  const other = "arn:aws:codewhisperer:eu-central-1:123456789012:profile/other";
+  await saveKiroAuth(credential, { authFile: f.authFile, account: "work" });
+  await saveProfileCatalog([{ arn: assignedProfile, name: "Team" }], {
+    authFile: f.authFile, account: "work", credential,
   });
-  assert.deepEqual(result, resolved);
-  assert.deepEqual(await f.read(), resolved);
+  assert.deepEqual(await loadKiroServiceAuth({ ...options, account: "work" }), credential);
+  for (const profiles of [null, [], [{ arn: other, name: "Other" }]]) {
+    if (profiles) await saveProfileCatalog(profiles, { authFile: f.authFile, credential });
+    assert.deepEqual(await loadKiroAuth(options), credential);
+    await assert.rejects(loadKiroServiceAuth(options), { code: "profile_unavailable" });
+    await assert.rejects(pin(options), { code: "profile_unavailable" });
+  }
+  const otherPin = pinnedKiroAuth({ authFile: f.authFile, profileArn: other });
+  assert.deepEqual(await otherPin(options), { ...credential, profile_arn: other });
+  assert.deepEqual(await f.read(), credential);
 });
 
-test("profile lookup cannot overwrite an independent login or resurrect a logout", async (t) => {
+test("profile listing cannot attach a stale catalog to an independent login or resurrect a logout", async (t) => {
   for (const logout of [false, true]) {
     const f = await fixture(t, unresolvedOidc());
     const replacement = { ...unresolvedOidc(), access_token: "independent-login" };
-    await assert.rejects(loadKiroAuth({
+    await listKiroProfiles({
       authFile: f.authFile, now,
       fetchImpl: async (url) => {
         if (url !== "https://management.us-east-1.kiro.dev/") return Response.json({ profiles: [] });
@@ -664,13 +683,14 @@ test("profile lookup cannot overwrite an independent login or resurrect a logout
         else await f.replace(replacement);
         return Response.json({ profiles: [{ arn: assignedProfile }] });
       },
-    }), { code: "credential_changed" });
+    });
+    assert.equal(await readProfileCatalog({ authFile: f.authFile }), null);
     if (logout) assert.equal((await getKiroAuthStatus({ authFile: f.authFile })).loggedIn, false);
     else assert.deepEqual(await f.read(), replacement);
   }
 });
 
-test("multiple profiles require an assigned explicit selection and include later pages", async (t) => {
+test("explicit selection checks later pages and rejects an unassigned ARN without changing the login", async (t) => {
   const credential = unresolvedOidc();
   const other = "arn:aws:codewhisperer:eu-central-1:123456789012:profile/other";
   const f = await fixture(t, credential);
@@ -680,42 +700,41 @@ test("multiple profiles require an assigned explicit selection and include later
       ? Response.json({ profiles: [{ arn: other, profileName: "Other team" }] })
       : Response.json({ profiles: [{ arn: assignedProfile, profileName: "Team" }], nextToken: "page-two" }),
   };
-  await assert.rejects(loadKiroAuth(options), (error) => {
-    assert.deepEqual(error.profiles.map((p) => p.arn), [assignedProfile, other]);
-    assert.ok(!JSON.stringify(error).includes(assignedProfile));
-    return error instanceof KiroAuthError;
-  });
+  await assert.rejects(selectKiroProfile(`${other}-not-assigned`, options), { code: "unknown_profile" });
   assert.deepEqual(await f.read(), credential);
-  await assert.rejects(loadKiroAuth({ ...options, profileArn: `${other}-not-assigned` }), KiroAuthError);
-  assert.deepEqual(await f.read(), credential);
-  const selected = await loadKiroAuth({ ...options, profileArn: other });
-  assert.equal(selected.profile_arn, other);
+  const catalog = await readProfileCatalog(options);
+  assert.deepEqual(catalog.profiles.map((profile) => profile.arn), [assignedProfile, other]);
+  await assert.rejects(loadKiroServiceAuth(options), { code: "profile_unavailable" });
+  assert.equal((await selectKiroProfile(other, options)).arn, other);
+  assert.deepEqual(await loadKiroServiceAuth(options), { ...credential, profile_arn: other });
   assert.equal((await f.read()).profile_arn, other);
 });
 
-test("empty or cyclic profile catalogs do not mutate the managed login", async (t) => {
-  for (const response of [
-    { profiles: [] },
-    { profiles: [{ arn: assignedProfile }], nextToken: "same-page" },
-  ]) {
-    const credential = unresolvedOidc();
-    const f = await fixture(t, credential);
-    await assert.rejects(loadKiroAuth({
-      authFile: f.authFile, now, fetchImpl: async () => Response.json(response),
-    }), KiroAuthError);
-    assert.deepEqual(await f.read(), credential);
-  }
+test("refresh recovery rejects a new OIDC issuer even with the same selected profile and tokens", async (t) => {
+  const previous = { ...unresolvedOidc(), expires_at: original.expires_at, profile_arn: assignedProfile };
+  const replacement = { ...previous, region: "us-east-1" };
+  const f = await fixture(t, replacement);
+  await saveProfileCatalog([{ arn: assignedProfile, name: "Team" }], { authFile: f.authFile, credential: replacement });
+  await assert.rejects(refreshExpiredKiroAuth(previous, {
+    authFile: f.authFile, now,
+    fetchImpl: async () => assert.fail("must not refresh against another issuer"),
+  }), /login or region changed/);
+  assert.deepEqual(await f.read(), replacement);
 });
 
-test("failed profile resolution retains a successfully rotated OIDC refresh credential", async (t) => {
+test("a pin revoked during OIDC refresh is rejected without losing rotated tokens or changing selection", async (t) => {
   const credential = { ...unresolvedOidc(), expires_at: original.expires_at };
   const f = await fixture(t, credential);
-  await assert.rejects(loadKiroAuth({
-    authFile: f.authFile, now,
-    fetchImpl: async (url) => String(url).includes("oidc.ap-northeast-2.amazonaws.com")
-      ? Response.json({ accessToken: "rotated-access", refreshToken: "rotated-refresh", expiresIn: 3600 })
-      : Response.json({ profiles: [] }),
-  }), KiroAuthError);
+  await saveProfileCatalog([{ arn: assignedProfile, name: "Team" }], { authFile: f.authFile, credential });
+  const pin = pinnedKiroAuth({ authFile: f.authFile, profileArn: assignedProfile });
+  await assert.rejects(pin({
+    now,
+    fetchImpl: async (url) => {
+      assert.equal(new URL(url).hostname, "oidc.ap-northeast-2.amazonaws.com");
+      await saveProfileCatalog([], { authFile: f.authFile, credential });
+      return Response.json({ accessToken: "rotated-access", refreshToken: "rotated-refresh", expiresIn: 3600 });
+    },
+  }), { code: "profile_unavailable" });
   const saved = await f.read();
   assert.equal(saved.access_token, "rotated-access");
   assert.equal(saved.refresh_token, "rotated-refresh");
@@ -864,12 +883,12 @@ test("runtime retries re-read API keys and stop after store logout, replacement,
   }
 });
 
-test("GovCloud Identity Center discovers only GovCloud profiles and preserves the selected ARN", async (t) => {
+test("GovCloud Identity Center lists only GovCloud profiles and permits an explicit pin without selecting it", async (t) => {
   const credential = { ...unresolvedOidc(), region: "us-gov-west-1" };
   const arn = "arn:aws-us-gov:codewhisperer:us-gov-east-1:123456789012:profile/team";
   const f = await fixture(t, credential);
   const urls = [];
-  const result = await loadKiroAuth({
+  const result = await listKiroProfiles({
     authFile: f.authFile, now,
     fetchImpl: async (url, request) => {
       urls.push(url);
@@ -880,10 +899,13 @@ test("GovCloud Identity Center discovers only GovCloud profiles and preserves th
     },
   });
   assert.deepEqual(urls.sort(), ["https://management.us-gov-east-1.kiro.dev/", "https://management.us-gov-west-1.kiro.dev/"]);
-  assert.deepEqual(result, { ...credential, profile_arn: arn });
-  assert.deepEqual(await f.read(), result);
+  assert.equal(result.complete, true);
+  assert.equal(result.selectedArn, null);
+  assert.deepEqual(result.profiles.map((profile) => profile.arn), [arn]);
   const pin = pinnedKiroAuth({ authFile: f.authFile, profileArn: arn });
-  assert.deepEqual(await pin({ now, fetchImpl: async () => assert.fail("valid cached profile needs no lookup") }), result);
+  assert.deepEqual(await pin({ now, fetchImpl: async () => assert.fail("valid cached profile needs no lookup") }),
+    { ...credential, profile_arn: arn });
+  assert.deepEqual(await f.read(), credential);
 });
 
 test("cached and listed profiles cannot cross the OAuth partition or use unsupported regions", async (t) => {
@@ -901,8 +923,8 @@ test("cached and listed profiles cannot cross the OAuth partition or use unsuppo
     }), /profile ARN or region/);
     const malformed = { ...credential, profile_arn: arn };
     await assert.rejects(f.replace(malformed), /profile ARN or region/);
-    await withDatabase(f.authFile, (db) => db.prepare("UPDATE credentials SET value = ? WHERE id = ?")
-      .run(JSON.stringify(malformed), "active"));
+    await withDatabase(f.authFile, (db) => db.prepare("UPDATE credentials SET value = ? WHERE account = ? AND id = ?")
+      .run(JSON.stringify(malformed), "default", "active"));
     await assert.rejects(readKiroAuth({ authFile: f.authFile }), /profile ARN or region/);
     let calls = 0;
     await assert.rejects(loadKiroAuth({
@@ -918,10 +940,13 @@ test("same-partition profiles outside supported service regions can be listed bu
   const arn = "arn:aws:codewhisperer:ap-southeast-2:123456789012:profile/team";
   const f = await fixture(t, credential);
   const fetchImpl = async () => Response.json({ profiles: [{ arn, profileName: "Other region" }] });
-  assert.deepEqual(await queryKiroProfiles(credential, { fetchImpl }), { complete: true, profiles: [
+  const catalog = await queryKiroProfiles(credential, { fetchImpl });
+  assert.deepEqual(catalog, { complete: true, profiles: [
     { arn, name: "Other region", region: "ap-southeast-2", accountId: "123456789012" },
   ] });
-  await assert.rejects(loadKiroAuth({ authFile: f.authFile, now, fetchImpl }), /profile ARN or region/);
+  await saveProfileCatalog(catalog.profiles, { authFile: f.authFile, credential });
+  const pin = pinnedKiroAuth({ authFile: f.authFile, profileArn: arn });
+  await assert.rejects(pin({ now, fetchImpl }), /profile ARN or region/);
   await assert.rejects(f.replace({ ...credential, profile_arn: arn }), /profile ARN or region/);
   assert.deepEqual(await f.read(), credential);
 });

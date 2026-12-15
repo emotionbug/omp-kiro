@@ -1,4 +1,4 @@
-import { loadKiroAuth, refreshExpiredKiroAuth } from "./auth.mjs";
+import { loadKiroServiceAuth, refreshExpiredKiroAuth } from "./auth.mjs";
 import { defaultFetch, fetchWithRetry, isTransientNetworkError, retryPolicy } from "./network.mjs";
 import { kiroCliServiceHeaders, kiroEndpoint } from "./wire.mjs";
 
@@ -242,8 +242,9 @@ export async function fetchKiroUsage({
   signal,
   fetchImpl = defaultFetch,
   authFile,
+  account,
   useEnv,
-  authProvider = (options) => loadKiroAuth({ ...options, useEnv }),
+  authProvider = (options) => loadKiroServiceAuth({ ...options, account, useEnv }),
   timeoutMs,
   now = Date.now,
   retry,
@@ -257,7 +258,7 @@ export async function fetchKiroUsage({
     let auth;
     try {
       auth = await abortable(
-        () => authProvider({ authFile, useEnv, signal: requestSignal, fetchImpl, retry }),
+        () => authProvider({ authFile, account, useEnv, signal: requestSignal, fetchImpl, retry }),
         requestSignal,
       );
     } catch (error) {
@@ -293,7 +294,7 @@ export async function fetchKiroUsage({
           retry,
           async prepareRequest(init) {
             auth = await refreshExpiredKiroAuth(auth, {
-              signal: requestSignal, fetchImpl, authFile, retry, authProvider, now,
+              signal: requestSignal, fetchImpl, authFile, account, retry, authProvider, now,
             });
             return { ...init, headers: kiroCliServiceHeaders("GetUsageLimits", auth.access_token, {
               attempt: ++attempt, maxAttempts,

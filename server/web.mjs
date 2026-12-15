@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { loadKiroAuth, refreshExpiredKiroAuth } from "./auth.mjs";
+import { loadKiroServiceAuth, refreshExpiredKiroAuth } from "./auth.mjs";
 import { defaultFetch, fetchWithRetry, isTlsError, retryPolicy } from "./network.mjs";
 import { kiroCliWebHeaders, kiroEndpoint } from "./wire.mjs";
 
@@ -40,7 +40,7 @@ async function responseJson(response, touch) {
 
 export function createKiroWebClient({
   fetchImpl = defaultFetch,
-  authProvider = loadKiroAuth,
+  authProvider = loadKiroServiceAuth,
   retry,
 } = {}) {
   async function request(method, params, signal) {

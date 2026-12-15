@@ -1,13 +1,15 @@
 import { AssistantMessageEventStream, toolWireSchema } from "@oh-my-pi/pi-ai";
 import { closeSession, discoverModels, runTurn } from "./server/bridge.mjs";
-import { createHttpTransport, discoverHttpModels } from "./server/http.mjs";
+import { createHttpTransport } from "./server/http.mjs";
 import { registerKiroCommands } from "./server/commands.mjs";
 import { abortableRequest, isTransientNetworkError, isTlsError } from "./server/network.mjs";
 import { registerKiroWebSearch } from "./server/web.mjs";
-import { pinnedKiroAuth, readKiroAuth } from "./server/auth.mjs";
-import { DEFAULT_ACCOUNT, kiroAccountTargets, listKiroAccounts, pinnedKiroTargets } from "./server/accounts.mjs";
-import { cachedKiroRouteModels, pooledKiroModelRows, providerModels, refreshManagedKiroCatalog } from "./server/catalog-refresh.mjs";
-import { kiroCatalogAccountId, readKiroModelCatalog } from "./server/model-catalog.mjs";
+import { listKiroAccounts, pinnedKiroAuth } from "./server/auth.mjs";
+import { DEFAULT_ACCOUNT, kiroAccountTargets } from "./server/accounts.mjs";
+import {
+  cachedKiroRouteModels, discoverKiroRouteModels, pooledKiroModelRows,
+  providerModels, refreshManagedKiroCatalog, syncKiroProfiles,
+} from "./server/catalog-refresh.mjs";
 import { kiroThinkingConfig } from "./server/effort.mjs";
 import { createKiroPool, KiroPoolError, noKiroAccount } from "./server/pool.mjs";
 import { createUsageCache } from "./server/usage-cache.mjs";
@@ -227,21 +229,19 @@ function streamKiro(model, context, options = {}, transport, route) {
 }
 
 
-/**
- * One account profile with its own auth, model catalog and native schemas.
- * `seed` is an offline snapshot catalog bound to this profile.
- */
-function accountEntry(target, seed, manualDiscovery) {
+/** One account profile with its own auth, model catalog and native schemas. */
+function accountEntry(target, manualDiscovery) {
   const authProvider = pinnedKiroAuth({
     authFile: target.authFile,
+    account: target.account,
     profileArn: target.arn ?? undefined,
     useEnv: target.account === DEFAULT_ACCOUNT,
   });
-  let models = seed;
+  let models;
   let pending;
   const load = () => {
     if (!pending) {
-      const request = discoverHttpModels({ authProvider }).then((catalog) => {
+      const request = discoverKiroRouteModels(authProvider).then((catalog) => {
         models = catalog;
         return catalog;
       });
@@ -329,9 +329,8 @@ export default async function kiroExtension(pi) {
   // Every usable account profile, keyed by its provider ID. Entries survive
   // re-reads while their store, ARN and label stay the same.
   const entries = new Map();
-  let snapshotSeed;
-  const syncTargets = async () => {
-    const { targets } = kiroAccountTargets(await listKiroAccounts());
+  const syncTargets = async (accounts) => {
+    const { targets } = kiroAccountTargets(accounts ?? await listKiroAccounts());
     const wanted = new Map(targets.map((target) => [target.provider, target]));
     for (const [name, entry] of entries) {
       const next = wanted.get(name);
@@ -341,8 +340,7 @@ export default async function kiroExtension(pi) {
     }
     for (const target of targets) {
       if (entries.has(target.provider)) continue;
-      const seeded = snapshotSeed && target.account === DEFAULT_ACCOUNT && (target.arn ?? null) === snapshotSeed.arn;
-      entries.set(target.provider, accountEntry(target, seeded ? snapshotSeed.models : undefined, manualDiscovery));
+      entries.set(target.provider, accountEntry(target, manualDiscovery));
     }
     return targets;
   };
@@ -363,7 +361,7 @@ export default async function kiroExtension(pi) {
     },
   });
 
-  // Pinned providers: the registered subset of account profiles.
+  // Every usable route has a pin, independent of how many accounts are signed in.
   const pinned = new Map();
   const pendingPinRefresh = new Set();
   const publishedManual = new Map();
@@ -374,15 +372,9 @@ export default async function kiroExtension(pi) {
     publishedManual.set(name, models.length);
     pi.registerProvider(name, providerConfig({ models }));
   };
-  const reconcilePinned = async (registry, signal) => {
-    let targets, wanted;
-    try {
-      targets = await syncTargets();
-      wanted = new Map(pinnedKiroTargets(targets).map((target) => [target.provider, entries.get(target.provider)]));
-    } catch {
-      // An unreadable accounts directory keeps the current registrations.
-      return;
-    }
+  const reconcilePinned = async (registry, signal, online) => {
+    const targets = await syncTargets(online ? await syncKiroProfiles({ signal }) : undefined);
+    const wanted = new Map(entries);
     signal?.throwIfAborted();
     for (const [name, entry] of pinned) {
       const next = wanted.get(name);
@@ -438,60 +430,15 @@ export default async function kiroExtension(pi) {
     }
   };
   let syncing = Promise.resolve();
-  const syncPinnedProviders = (registry, signal) => {
-    const reconcile = () => reconcilePinned(registry, signal);
+  const syncPinnedProviders = (registry, signal, online = false) => {
+    const reconcile = () => reconcilePinned(registry, signal, online);
     return (syncing = syncing.then(reconcile, reconcile));
   };
 
-  // An explicit offline snapshot lists kiro-http models at startup. It is
-  // bound to the default account's profile, whose pooled entry reuses it.
-  const catalogFile = process.env.OMP_KIRO_MODEL_CATALOG_FILE;
-  if (manualDiscovery && catalogFile !== undefined)
-    throw new Error("Use OMP_KIRO_DISCOVERY=manual without OMP_KIRO_MODEL_CATALOG_FILE.");
-  let snapshotActive = false;
-  let snapshotAccountId = null;
-  let models;
-  if (catalogFile !== undefined) {
-    try {
-      const auth = await readKiroAuth();
-      const rows = await readKiroModelCatalog(catalogFile, { auth });
-      models = providerModels(rows, "http");
-      snapshotAccountId = kiroCatalogAccountId(auth);
-      snapshotSeed = { arn: auth.kind === "api-key" ? null : auth.profile_arn ?? null, models: rows };
-    } catch (error) {
-      // Keep the snapshot registration offline even when this login is dead.
-      // An explicit model refresh can adopt a replacement login.
-      if (error?.code !== "credential_disabled") throw error;
-      models = [];
-    }
-    snapshotActive = true;
-  }
-  const useLiveCatalog = () => {
-    const notice = snapshotActive
-      ? "The configured model snapshot belongs to the previous profile and is bypassed in this process. Regenerate it with models.cmd before restarting with that snapshot."
-      : undefined;
-    snapshotActive = false;
-    snapshotSeed = undefined;
-    registerProvider({ models: [], fetchDynamicModels: poolModels });
-    return notice;
-  };
-  const checkSnapshotIdentity = async () => {
-    if (!snapshotActive) return;
-    let accountId;
-    try {
-      accountId = kiroCatalogAccountId(await readKiroAuth());
-    } catch {
-      return;
-    }
-    if (accountId !== snapshotAccountId) useLiveCatalog();
-  };
-  // Startup snapshots remain authoritative until the default account changes.
-  if (!manualDiscovery)
-    registerProvider(models !== undefined ? { models } : { fetchDynamicModels: poolModels });
-  // A host may discover every dynamic registration on its startup drain.
-  // A default-account snapshot cannot seed other accounts; explicitly
-  // reconcile those providers with /kiro-accounts when ready to go online.
-  if (catalogFile === undefined) await syncPinnedProviders();
+  if (process.env.OMP_KIRO_MODEL_CATALOG_FILE !== undefined)
+    throw new Error("Single-account snapshots are unsupported. Unset OMP_KIRO_MODEL_CATALOG_FILE and use OMP_KIRO_DISCOVERY=manual.");
+  if (!manualDiscovery) registerProvider({ fetchDynamicModels: poolModels });
+  await syncPinnedProviders(undefined, undefined, !manualDiscovery);
   const catalogCommand = process.env.PASEO_OMP_CATALOG_COMMAND;
   if (manualDiscovery && /^paseo-catalog-[a-f0-9]{32}$/.test(catalogCommand)) {
     pi.on("session_start", (_event, ctx) => {
@@ -506,7 +453,7 @@ export default async function kiroExtension(pi) {
               (provider === POOL || /^kiro-[a-z0-9-]+-[a-z0-9]+$/.test(provider))) {
             try {
               // Settings can write new catalogs after this session starts. Only read the
-              // local account stores; never discover online or select a different route.
+              // local account database; never discover online or select a different route.
               const catalog = await syncPinnedProviders();
               const rows = provider === POOL ? catalog?.pooled : pinned.has(provider) && catalog?.byProvider.get(provider);
               if (rows && rows.some(row => row.id === modelId)) {
@@ -522,11 +469,15 @@ export default async function kiroExtension(pi) {
   }
 
   const refreshManualModels = async (selectedProvider, signal, account) => {
+    const target = pinned.get(selectedProvider)?.target;
+    if (selectedProvider && !target) throw unavailableAccount();
     let catalog;
     try {
-      await refreshManagedKiroCatalog({ signal, account });
+      await refreshManagedKiroCatalog({
+        signal, account: target?.account ?? account, profile: target?.arn ?? undefined,
+      });
     } finally {
-      // Keep registrations tied to the current stores even if a request
+      // Keep registrations tied to the current logins even if a request
       // failed or was cancelled after some catalog writes had committed.
       catalog = await syncPinnedProviders();
     }
@@ -539,8 +490,7 @@ export default async function kiroExtension(pi) {
     if (manualDiscovery) {
       await refreshManualModels(undefined, signal, account);
     } else {
-      if (account === DEFAULT_ACCOUNT && snapshotActive) useLiveCatalog();
-      await syncPinnedProviders(registry);
+      await syncPinnedProviders(registry, signal);
       signal.throwIfAborted();
       await registry.refreshProvider(provider);
     }
@@ -569,8 +519,7 @@ export default async function kiroExtension(pi) {
   registerKiroCommands(pi, {
     transport,
     services: {
-      onBeforeModelRefresh: checkSnapshotIdentity,
-      onProfileChanged: async () => (snapshotActive ? useLiveCatalog() : undefined),
+      ...(manualDiscovery ? {} : { syncProfiles: (registry, signal) => syncPinnedProviders(registry, signal, true) }),
       pinnedTarget: (name) => pinned.get(name),
       onAccountsChanged: syncPinnedProviders,
       onLogin,

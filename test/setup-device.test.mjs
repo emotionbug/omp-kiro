@@ -6,7 +6,6 @@ import { PassThrough } from 'node:stream';
 import { createInterface } from 'node:readline';
 import { test } from 'node:test';
 import { setupDevice } from '../setup-device.mjs';
-import { kiroAccountAuthFile } from '../server/accounts.mjs';
 import { readAuthSnapshot } from '../server/auth.mjs';
 import { kiroLoginFailure, loginKiroAccount } from '../server/login.mjs';
 import { OidcLoginError } from '../server/oidc-login.mjs';
@@ -190,7 +189,7 @@ for (const [status, reason, modelsCalls] of [
   test(`device setup keeps the login and reports ${status}`, async t => {
     const directory = await mkdtemp(join(tmpdir(), 'omp-kiro-setup-device-'));
     t.after(() => rm(directory, { recursive: true, force: true }));
-    const authFile = join(directory, 'auth.sqlite3');
+    const authFile = join(directory, 'accounts.sqlite3');
     let approved = false;
     const calls = [];
     t.mock.method(globalThis, 'fetch', async (url, init) => {
@@ -242,7 +241,8 @@ for (const [status, reason, modelsCalls] of [
     assert.doesNotMatch(JSON.stringify(result), /fixture-private|FIXTURE-CODE|app\.kiro\.dev/);
     assert.deepEqual(calls, ['/oauth/device/authorization', '/oauth/device/poll',
       'ListAvailableProfiles', 'ListAvailableProfiles', ...Array(modelsCalls).fill('ListAvailableModels')]);
-    const raw = await readAuthSnapshot({ authFile: kiroAccountAuthFile('work', { authFile }) });
+    const raw = await readAuthSnapshot({ authFile, account: 'work' });
     assert.equal(JSON.parse(raw).access_token, 'fixture-private-access');
+    assert.equal(JSON.parse(raw).profile_arn, undefined);
   });
 }

@@ -12,7 +12,7 @@ export class KiroPoolError extends Error {
 }
 
 export const noKiroAccount = () => new KiroPoolError(
-  "No usable Kiro account profile is signed in for kiro-http. Run omp-kiro accounts, then sign in again with omp-kiro login --account <name>.",
+  "No usable Kiro account profile is available for kiro-http. Run /kiro-models to sync profiles or /kiro-login to sign in.",
   "no_account",
 );
 
