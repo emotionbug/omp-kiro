@@ -52,6 +52,29 @@ async function host(mode, models, settings = scope()) {
   };
 }
 
+test("unset mode lowers the native trigger by default without blocking hosts that lack per-model settings", async (t) => {
+  const previous = process.env.OMP_KIRO_COMPACTION;
+  delete process.env.OMP_KIRO_COMPACTION;
+  t.after(() => {
+    if (previous !== undefined) process.env.OMP_KIRO_COMPACTION = previous;
+  });
+  const h = await host(undefined, [model("gpt-6.2-astra"), model("grok-4.7", pin)]);
+  assert.deepEqual(h.emit("session_start"), {
+    "kiro-http/gpt-6.2-astra": "f244800",
+    "kiro-work-team02/grok-4.7": "f180000",
+  });
+
+  const handlers = new Map();
+  const pi = { on: (event, handler) => handlers.set(event, handler) };
+  const routes = new Map([[pool, {}]]);
+  await registerKiroCompaction(pi, routes, { load: () => ({}) });
+  const missing = Object.assign(new Error("Host does not export compaction"), { code: "ERR_PACKAGE_PATH_NOT_EXPORTED" });
+  await registerKiroCompaction(pi, routes, { load: async () => { throw missing; } });
+  assert.equal(handlers.size, 0);
+  const broken = new Error("Settings initialization failed");
+  await assert.rejects(registerKiroCompaction(pi, routes, { load: async () => { throw broken; } }), broken);
+});
+
 test("auto installs exact fixed OMP triggers for known models on the pool and live HTTP pins only", async () => {
   const h = await host("auto", [
     model("gpt-5.6-sol"), model("gpt-5.6-terra"), model("gpt-5.6-luna"), model("gpt-6-luna"),

@@ -89,7 +89,9 @@ For existing managed Passession profiles, rerun [HTTP profile setup](#omp-http-p
 - Credits come from Kiro's metering events, not a token estimate. A dash means unreported, not zero. Cache hit rate is cache-read tokens divided by uncached + cache-read + cache-write input tokens. The aggregate weights requests by input tokens and omits incomplete counters. `/kiro-usage` shows account balances instead.
 - Session usage records include request counters, profile provider, and completion/HTTP status. These counters contain no prompt, answer text, profile ARN, or credentials. Command reports are excluded from model context.
 
-**Optional early compaction** (OMP 19.8.1): start with `OMP_KIRO_COMPACTION=auto omp` to request OMP's normal compaction 10% before [Kiro's long-context price thresholds](https://kiro.dev/docs/models/). Targets are 244,800 input tokens for GPT-5.6 Sol/Terra/Luna, GPT-6 Luna and GPT-6.2 Astra, 90,000 for Claude Haiku 5.5, and 180,000 for Grok 4.7. A number such as `OMP_KIRO_COMPACTION=80000` lowers those targets further (minimum 32,000). Unset or `off` leaves OMP unchanged.
+**Early compaction is on by default** for Kiro HTTP when OMP supports per-model compaction settings. Leaving `OMP_KIRO_COMPACTION` unset has the same effect as `auto` on supported hosts. Older hosts without those settings keep their normal compaction behavior. Set `OMP_KIRO_COMPACTION=off` to opt out.
+
+The default triggers are 10% below [Kiro's long-context price thresholds](https://kiro.dev/docs/models/): 244,800 input tokens for GPT-5.6 Sol/Terra/Luna, GPT-6 Luna and GPT-6.2 Astra, 90,000 for Claude Haiku 5.5, and 180,000 for Grok 4.7. A number such as `OMP_KIRO_COMPACTION=80000` lowers those targets further (minimum 32,000).
 
 Only recognized HTTP models are affected, including pinned profiles. This does not edit settings files, override custom model rules or earlier triggers, enable disabled compaction, or change a model's advertised window. It is not a hard spending cap: compaction itself can consume credits, and a large input or tool result can cross a tier in one step.
 

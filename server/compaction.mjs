@@ -7,7 +7,7 @@ function automaticLimit(id) {
 }
 
 // OMP exposes these package exports from both the CLI bundle and source installs.
-// Keep them lazy: default/off and ACP need no compaction support from the host.
+// Keep them lazy: explicit off and ACP need no compaction support from the host.
 async function loadCompaction() {
   const [{ findScopedSettings }, context, { matchModelCompactionThreshold }, { resolveThresholdTokens }] =
     await Promise.all([
@@ -28,16 +28,30 @@ async function loadCompaction() {
 export async function registerKiroCompaction(pi, routes, {
   mode = process.env.OMP_KIRO_COMPACTION, load = loadCompaction,
 } = {}) {
-  if (mode === undefined || mode === "off") return;
-  const cap = mode === "auto" ? Infinity : Number(mode);
-  if (mode !== "auto" && (!/^[1-9]\d*$/.test(mode) || !Number.isSafeInteger(cap) || cap < 32_000))
+  if (mode === "off") return;
+  const implicit = mode === undefined;
+  const automatic = implicit || mode === "auto";
+  const cap = automatic ? Infinity : Number(mode);
+  if (!automatic && (!/^[1-9]\d*$/.test(mode) || !Number.isSafeInteger(cap) || cap < 32_000))
     throw new Error("OMP_KIRO_COMPACTION must be off, auto or an integer token cap of at least 32000");
 
+  // Older hosts can still run the HTTP provider. Only require the optional
+  // compaction APIs when the user explicitly requested them.
+  let host;
+  try {
+    host = await load();
+  } catch (error) {
+    if (implicit && ["ERR_MODULE_NOT_FOUND", "MODULE_NOT_FOUND", "ERR_PACKAGE_PATH_NOT_EXPORTED"].includes(error.code))
+      return;
+    throw error;
+  }
   const { findScopedSettings, compaction, thresholds, thresholdsEnabled, matchModelCompactionThreshold,
-    resolveThresholdTokens } = await load();
+    resolveThresholdTokens } = host;
   if (!findScopedSettings || !compaction || !thresholds?.override || !thresholdsEnabled ||
-      !matchModelCompactionThreshold || !resolveThresholdTokens)
-    throw new Error("OMP_KIRO_COMPACTION requires OMP with per-model compaction points (19.8.1 or newer)");
+      !matchModelCompactionThreshold || !resolveThresholdTokens) {
+    if (implicit) return;
+    throw new Error("OMP_KIRO_COMPACTION requires OMP with per-model compaction points");
+  }
 
   function collect(entries, registry, existing, policy) {
     for (const provider of routes.keys()) {
