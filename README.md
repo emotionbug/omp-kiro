@@ -91,7 +91,7 @@ For existing managed Passession profiles, rerun [HTTP profile setup](#omp-http-p
 
 **Early compaction is on by default** for Kiro HTTP when OMP supports per-model compaction settings. Leaving `OMP_KIRO_COMPACTION` unset has the same effect as `auto` on supported hosts. Older hosts without those settings keep their normal compaction behavior. Set `OMP_KIRO_COMPACTION=off` to opt out.
 
-The default triggers are 10% below [Kiro's long-context price thresholds](https://kiro.dev/docs/models/): 244,800 input tokens for GPT-5.6 Sol/Terra/Luna, GPT-6 Luna and GPT-6.2 Astra, 90,000 for Claude Haiku 5.5, and 180,000 for Grok 4.7. A number such as `OMP_KIRO_COMPACTION=80000` lowers those targets further (minimum 32,000).
+The default trigger is 10% below each model's [long-context price threshold](https://kiro.dev/docs/models/). For example, a 272,000-token threshold triggers compaction at 244,800 input tokens. A number such as `OMP_KIRO_COMPACTION=80000` lowers those targets further (minimum 32,000). The extension uses only the [reviewed prices bundled with your installation](server/context-pricing.json); it never fetches documentation at runtime. Update the extension to get newly reviewed thresholds.
 
 Only recognized HTTP models are affected, including pinned profiles. This does not edit settings files, override custom model rules or earlier triggers, enable disabled compaction, or change a model's advertised window. It is not a hard spending cap: compaction itself can consume credits, and a large input or tool result can cross a tier in one step.
 
@@ -428,6 +428,10 @@ npm run check
 npm run lint
 npm test
 ```
+
+**Long-context prices.** The **Update Kiro context pricing** workflow checks [Kiro's cost table and two-tier pricing note](https://kiro.dev/docs/models.md) daily and on manual dispatch. It opens or updates one review PR only when prices, thresholds or models change. It never merges changes. For forks, enable **Settings → Actions → General → Workflow permissions → Allow GitHub Actions to create and approve pull requests** to use the default token.
+
+Run `npm run update:pricing -- --check` to compare without writing or `npm run update:pricing` to refresh the snapshot. Review model IDs against Kiro's catalog and check both rates and the token boundary. Incomplete or contradictory documentation and disappearing models stop the update without replacing the snapshot. Confirm retirements manually before removing entries. These rates are for reviewing price tiers, not for calculating billed credits.
 
 Historical 0.5 native-plugin tests covered scoped accounts, read-only SQLite, expiry/rejection, precise quota pools, and duplicate purchase projections with controlled HTTP peers. An isolated Linux Passession 0.13.13 smoke verified that former plugin's setup, persisted enablement across reload, Kiro source discovery, and expired-login reporting with byte-identical authentication storage. That executable and its tests are now removed; these observations do not verify the new built-in source or a daemon upgrade.
 

@@ -1,6 +1,18 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { registerKiroCompaction } from "../server/compaction.mjs";
+import contextPricing from "../server/context-pricing.json" with { type: "json" };
+
+// Fixed inputs for host policy tests, independent of future price updates.
+const pricing = [
+  { thresholdTokens: 272_000, family: "gpt-5.6", rates: {
+    "gpt-5.6-sol": { base: 4, long: 8 }, "gpt-5.6-terra": { base: 2, long: 4 }, "gpt-5.6-luna": { base: 1, long: 2 },
+  } },
+  { thresholdTokens: 272_000, rates: { "gpt-6-luna": { base: 1, long: 2 }, "gpt-6.2-astra": { base: 2, long: 4 } } },
+  { thresholdTokens: 100_000, rates: { "claude-haiku-5.5": { base: 0.1, long: 0.5 } } },
+  { thresholdTokens: 200_000, rates: { "grok-4.7": { base: 3, long: 6 } } },
+  { thresholdTokens: 135_000, rates: { "example-7.3-lite": { base: 2, long: 3 } } },
+];
 
 const pool = "kiro-http";
 const pin = "kiro-work-team02";
@@ -19,13 +31,14 @@ function scope({ enabled = true, byModel = true, keepRecentTokens = 20_000, thre
   };
 }
 
-async function host(mode, models, settings = scope()) {
+async function host(mode, models, { settings = scope(), pricing } = {}) {
   const handlers = new Map();
   const routes = new Map([[pool, {}], [pin, {}]]);
   const modelRegistry = { getProviderModels: (provider) => models.filter((row) => row.provider === provider) };
   let active;
   await registerKiroCompaction({ on: (event, handler) => handlers.set(event, handler) }, routes, {
     mode,
+    pricing,
     load: () => ({
       findScopedSettings: () => active,
       compaction: { get: (s) => s.policy },
@@ -58,11 +71,18 @@ test("unset mode lowers the native trigger by default without blocking hosts tha
   t.after(() => {
     if (previous !== undefined) process.env.OMP_KIRO_COMPACTION = previous;
   });
-  const h = await host(undefined, [model("gpt-6.2-astra"), model("grok-4.7", pin)]);
-  assert.deepEqual(h.emit("session_start"), {
-    "kiro-http/gpt-6.2-astra": "f244800",
-    "kiro-work-team02/grok-4.7": "f180000",
-  });
+  const models = [];
+  const expected = {};
+  for (const { thresholdTokens, rates } of contextPricing) {
+    for (const id of Object.keys(rates)) {
+      for (const provider of [pool, pin]) {
+        models.push(model(id, provider, thresholdTokens * 2));
+        expected[`${provider}/${id}`] = `f${Math.floor(thresholdTokens * 9 / 10)}`;
+      }
+    }
+  }
+  const h = await host(undefined, models);
+  assert.deepEqual(h.emit("session_start"), expected);
 
   const handlers = new Map();
   const pi = { on: (event, handler) => handlers.set(event, handler) };
@@ -82,7 +102,7 @@ test("auto installs exact fixed OMP triggers for known models on the pool and li
     model("grok-4.7", pool, 500_000), model("auto"), model("gpt-6.3-astra"), model("gpt-5.60"),
     model("claude-haiku-5.5-preview"), model("grok-4.7", "kiro-another-provider"),
     { ...model("gpt-6-luna", pin), api: "kiro-cli-acp" }, model("gpt-5.6-sol", pin, 128_000),
-  ]);
+  ], { pricing });
   assert.deepEqual(h.emit("session_start"), {
     "kiro-http/gpt-5.6-sol": "f244800",
     "kiro-http/gpt-5.6-terra": "f244800",
@@ -95,9 +115,26 @@ test("auto installs exact fixed OMP triggers for known models on the pool and li
   });
 });
 
+test("new tiers and exact catalog aliases work without enabling sibling models", async () => {
+  const h = await host("auto", [
+    model("gpt-5.6"), model("gpt-5-6-sol"), model("gpt-6.0-luna"), model("GPT-6-0-LUNA", pin),
+    model("claude-haiku-5-5"), model("example-7.3-lite"), model("example-7-3-lite", pin),
+    model("example-7.3-lite-preview"), model("example-7.3"), model("gpt-5.6-plus"),
+  ], { pricing });
+  assert.deepEqual(h.emit("session_start"), {
+    "kiro-http/gpt-5.6": "f244800",
+    "kiro-http/gpt-5-6-sol": "f244800",
+    "kiro-http/gpt-6.0-luna": "f244800",
+    "kiro-work-team02/GPT-6-0-LUNA": "f244800",
+    "kiro-http/claude-haiku-5-5": "f90000",
+    "kiro-http/example-7.3-lite": "f121500",
+    "kiro-work-team02/example-7-3-lite": "f121500",
+  });
+});
+
 test("custom limits only lower tier triggers and never delay an earlier native compaction", async () => {
   const rows = [model("gpt-6.2-astra"), model("claude-haiku-5.5"), model("grok-4.7"), model("auto")];
-  const h = await host("120000", rows);
+  const h = await host("120000", rows, { pricing });
   assert.deepEqual(h.emit("session_start"), {
     "kiro-http/gpt-6.2-astra": "f120000",
     "kiro-http/claude-haiku-5.5": "f90000",
@@ -116,7 +153,7 @@ test("model overrides retain their layer and precedence across route changes, co
   const first = scope({ saved, runtime });
   const second = scope();
   const rows = [model("gpt-6-luna"), model("grok-4.7"), model("claude-haiku-5.5", pin)];
-  const h = await host("auto", rows, first);
+  const h = await host("auto", rows, { settings: first, pricing });
   h.emit("session_start");
   assert.deepEqual(first.runtime, { ...runtime, "kiro-work-team02/claude-haiku-5.5": "f90000" });
   h.emit("session_start", rows[0], second);
@@ -139,7 +176,7 @@ test("model overrides retain their layer and precedence across route changes, co
 
 test("disabling native compaction drops the temporary override without creating an empty runtime layer", async () => {
   const settings = scope();
-  const h = await host("auto", [model("gpt-6-luna")], settings);
+  const h = await host("auto", [model("gpt-6-luna")], { settings, pricing });
   h.emit("session_start");
   assert.equal(settings.runtime["kiro-http/gpt-6-luna"], "f244800");
   settings.policy.enabled = false;

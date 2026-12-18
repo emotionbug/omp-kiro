@@ -1,9 +1,21 @@
-// Two-tier request pricing, not model capacities: https://kiro.dev/docs/models/
-// Keep 10% for the next prompt/tool results. OMP's trigger is not a hard limit.
-function automaticLimit(id) {
-  if (/^gpt-(?:5[.-]6(?:-(?:sol|terra|luna))?|6(?:[.-]0)?-luna|6[.-]2-astra)$/i.test(id)) return 244_800;
-  if (/^claude-haiku-5[.-]5$/i.test(id)) return 90_000;
-  if (/^grok-4[.-]7$/i.test(id)) return 180_000;
+import contextPricing from "./context-pricing.json" with { type: "json" };
+
+function compactionLimits(pricing) {
+  const limits = new Map();
+  for (const { thresholdTokens, family, rates } of pricing) {
+    // Keep 10% for the next prompt/tool results. OMP's trigger is not a hard limit.
+    const trigger = Math.floor(thresholdTokens * 0.9);
+    const ids = Object.keys(rates);
+    if (family) ids.push(family);
+    for (const id of ids) {
+      // Match exact catalog spellings, including 6-luna / 6.0-luna / 6-0-luna.
+      limits.set(id, trigger);
+      const decimal = id.replace(/-(\d+)-(?=[a-z])/, "-$1.0-");
+      if (decimal !== id) limits.set(decimal, trigger);
+      if (decimal.includes(".")) limits.set(decimal.replaceAll(".", "-"), trigger);
+    }
+  }
+  return limits;
 }
 
 // OMP exposes these package exports from both the CLI bundle and source installs.
@@ -26,7 +38,7 @@ async function loadCompaction() {
 
 /** Install only exact, session-local compaction points for this extension's HTTP routes. */
 export async function registerKiroCompaction(pi, routes, {
-  mode = process.env.OMP_KIRO_COMPACTION, load = loadCompaction,
+  mode = process.env.OMP_KIRO_COMPACTION, load = loadCompaction, pricing = contextPricing,
 } = {}) {
   if (mode === "off") return;
   const implicit = mode === undefined;
@@ -53,13 +65,14 @@ export async function registerKiroCompaction(pi, routes, {
     throw new Error("OMP_KIRO_COMPACTION requires OMP with per-model compaction points");
   }
 
+  const limits = compactionLimits(pricing);
   function collect(entries, registry, existing, policy) {
     for (const provider of routes.keys()) {
       for (const model of registry.getProviderModels(provider)) {
         if (model.api !== "kiro-cli-http" || model.provider !== provider) continue;
-        const automatic = automaticLimit(model.id);
-        if (!automatic) continue;
-        const trigger = Math.min(automatic, cap);
+        const limit = limits.get(model.id.toLowerCase());
+        if (!limit) continue;
+        const trigger = Math.min(limit, cap);
         if (!(model.contextWindow > trigger) || trigger <= policy.keepRecentTokens ||
             trigger >= resolveThresholdTokens(model.contextWindow, policy)) continue;
         const key = `${provider}/${model.id}`;

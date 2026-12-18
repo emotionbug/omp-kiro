@@ -1,0 +1,56 @@
+[
+  {
+    "thresholdTokens": 100000,
+    "rates": {
+      "claude-haiku-5.5": {
+        "base": 0.06,
+        "long": 0.3
+      }
+    }
+  },
+  {
+    "thresholdTokens": 272000,
+    "family": "gpt-5.6",
+    "rates": {
+      "gpt-5.6-luna": {
+        "base": 0.6,
+        "long": 1.2
+      },
+      "gpt-5.6-sol": {
+        "base": 4.4,
+        "long": 8.8
+      },
+      "gpt-5.6-terra": {
+        "base": 2.2,
+        "long": 4.4
+      }
+    }
+  },
+  {
+    "thresholdTokens": 272000,
+    "rates": {
+      "gpt-6-luna": {
+        "base": 0.2,
+        "long": 0.4
+      }
+    }
+  },
+  {
+    "thresholdTokens": 272000,
+    "rates": {
+      "gpt-6.2-astra": {
+        "base": 7.2,
+        "long": 14.4
+      }
+    }
+  },
+  {
+    "thresholdTokens": 200000,
+    "rates": {
+      "grok-4.7": {
+        "base": 2.7,
+        "long": 5.4
+      }
+    }
+  }
+]
