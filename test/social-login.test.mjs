@@ -484,10 +484,11 @@ test("a single-use social authorization code is never automatically exchanged tw
   assert.equal(calls, 1);
 });
 
-test("social refresh waits through a long DNS outage at the default 30-second cadence", async (t) => {
+test("an explicit refresh budget can recover from a long DNS outage at the default cadence", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const bodies = [];
   const pending = refreshSocial({
+    retry: { maxAttempts: 5 },
     credential: { kind: "social", provider: "google", refresh_token: token.refreshToken },
     now: () => time,
     fetchImpl: async (_url, init) => {

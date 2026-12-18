@@ -110,6 +110,96 @@ test("native request preserves system, assistant tool uses and real parallel too
   assert.equal(current.userInputMessageContext.additionalContext[0].innerContext, "/work");
 });
 
+function readExchange(id, name, args, content, metadata) {
+  return [
+    { role: "assistant", content: [{ type: "toolCall", id, name, arguments: args }] },
+    { role: "toolResult", toolCallId: id, toolName: name, content, ...metadata },
+  ];
+}
+
+test("wire keeps every read pair but sends unchanged text once per tool and argument set", async () => {
+  const text = "file contents\n".repeat(100);
+  const tools = ["read", "read_file", "read_files"].map((name) => ({ ...context.tools[0], name }));
+  const messages = [
+    ...readExchange("same", "read", { path: "a:2-5" }, text),
+    ...readExchange("same", "read", { path: "b:2-5" }, text),
+    ...readExchange("again", "read", { path: "a:2-5" }, [{ type: "text", text }]),
+    ...readExchange("single", "read_file", { path: "a:2-5", offset: 2 }, text),
+    ...readExchange("repeat", "read_file", { offset: 2, path: "a:2-5" }, text),
+    ...readExchange("many", "read_files", { paths: ["a", "b"], start_line: 2 }, text),
+    ...readExchange("last", "read_files", { paths: ["a", "b"], start_line: 2 }, text),
+  ];
+  const original = structuredClone(messages);
+  const run = transport(async (_url, request) => {
+    const { history, currentMessage } = JSON.parse(request.body).conversationState;
+    const uses = history.flatMap((entry) => entry.assistantResponseMessage?.toolUses ?? []);
+    const results = [...history, currentMessage].flatMap((entry) => entry.userInputMessage?.userInputMessageContext?.toolResults ?? []);
+    assert.deepEqual(uses.map(({ toolUseId, name, input }) => [toolUseId, name, input]),
+      messages.filter((message) => message.role === "assistant").map(({ content: [call] }) => [call.id, call.name, call.arguments]));
+    assert.deepEqual(results.map(({ toolUseId, status }) => [toolUseId, status]), uses.map(({ toolUseId }) => [toolUseId, "success"]));
+    const notice = resultText(results[2]);
+    assert.match(notice, /already in context/);
+    assert.ok(notice.length < text.length);
+    assert.deepEqual(results.map(resultText), [text, text, notice, text, notice, text, notice]);
+    return response([frame("assistantResponseEvent", { content: "answer" })]);
+  });
+  await run({ model: "model", context: { messages, tools } });
+  assert.deepEqual(messages, original);
+});
+
+test("read elision never conflates selectors, changed text, errors, images or non-read calls", () => {
+  const text = "unchanged content\n".repeat(10);
+  const path = { path: "a" };
+  const mixed = [{ type: "text", text }, image("image/png", "file image")];
+  const cases = [
+    [["read", path], ["read", { path: "a:1-2" }]],
+    [["read", path], ["read_file", path]],
+    [["read_file", { ...path, limit: 2 }], ["read_file", { ...path, limit: 3 }]],
+    [["read_files", { paths: ["a", "b"] }], ["read_files", { paths: ["b", "a"] }]],
+    [["read", path], ["read", path, `${text} `]],
+    [["read", path, text, { isError: true }], ["read", path]],
+    [["read", path], ["read", path, text, { isError: true }]],
+    [["read", path, mixed], ["read", path]],
+    [["read", path], ["read", path, mixed]],
+    [["read", path, text, { details: { truncation: { truncated: true } } }], ["read", path]],
+    [["read", path, "tiny"], ["read", path, "tiny"]],
+    [["read", {}], ["read", {}]],
+    [["bash", path], ["bash", path]],
+  ];
+  for (const [first, second] of cases) {
+    const exchange = (id, [name, args, content = text, metadata]) => readExchange(id, name, args, content, metadata);
+    const messages = [...exchange("first", first), ...exchange("second", second)];
+    const { currentMessage } = buildHttpRequest({ model: "model", context: { messages } }).conversationState;
+    const [result] = toolResults(currentMessage);
+    assert.equal(resultText(result), typeof second[2] === "string" ? second[2] : text);
+    assert.equal(result.status, second[3]?.isError ? "error" : "success");
+  }
+});
+
+test("budgeting retains a full read before each notice, or sends explicit truncations", () => {
+  const read = (id, text, path = "a") => readExchange(id, "read", { path }, text);
+  const results = (contextWindow, messages) => {
+    const { history, currentMessage } = buildHttpRequest({ model: "model", contextWindow, context: { messages } }).conversationState;
+    return [...history, currentMessage].flatMap((entry) => entry.userInputMessage?.userInputMessageContext?.toolResults ?? []).map(resultText);
+  };
+  const text = "a".repeat(100_000);
+  const pair = [...read("first", text), ...read("second", text)];
+  const [full, notice] = results(40_000, pair);
+  assert.equal(full, text, "elision before budgeting avoids unnecessary shrinking");
+  assert.match(notice, /already in context/);
+  const [oldest, other, promoted, repeated] = results(40_000, [
+    ...read("oldest", text), ...read("other", "b".repeat(85_000), "b"), ...pair,
+  ]);
+  assert.match(oldest, /Tool result truncated/);
+  assert.match(other, /Tool result truncated/);
+  assert.equal(promoted, text);
+  assert.equal(repeated, notice);
+  for (const value of results(16_000, pair)) assert.match(value, /Tool result truncated/);
+  const large = "a".repeat(800_001);
+  for (const value of results(400_000, [...read("a", large), ...read("b", large)]))
+    assert.match(value, /of 800001 UTF-8 bytes were sent/);
+});
+
 test("system prompt arrays precede user input without changing host history", () => {
   const input = {
     model: "model",
@@ -271,9 +361,9 @@ test("framed text and interleaved tool fragments assemble native calls and repor
     assert.equal(body.agentMode, undefined);
     assert.equal(body.conversationState.agentTaskType, "vibe");
     assert.equal(body.conversationState.rootConversationId, body.conversationState.conversationId);
-    assert.equal(request.headers["x-amzn-kiro-attempt"], "1;max=0");
+    assert.equal(request.headers["x-amzn-kiro-attempt"], "1;max=2");
     assert.equal(request.headers["x-amzn-kiro-fallback"], "0;max=0");
-    assert.equal(request.headers["amz-sdk-request"], "attempt=1; max=0");
+    assert.equal(request.headers["amz-sdk-request"], "attempt=1; max=2");
     assert.match(request.headers["amz-sdk-invocation-id"], /^[0-9a-f-]{36}$/);
     assert.match(request.headers["user-agent"], /aws-sdk-rust\/1\.6\.0.*md\/appVersion-3\.2\.0.*AmazonQ-For-CLI/);
     assert.match(request.headers["x-amz-user-agent"], /api\/codewhispererstreaming\/.* m\/F /);
@@ -305,7 +395,7 @@ test("framed text and interleaved tool fragments assemble native calls and repor
   const result = await run({
     model: "claude-sonnet-4.5",
     context,
-    retry: { maxAttempts: null },
+    retry: { maxAttempts: 5 },
     onText: (value) => text.push(value),
   });
   assert.deepEqual(text, ["한글 🙂"]);
@@ -795,7 +885,7 @@ test("a real transient socket drop recovers the identical model, body and sessio
   assert.deepEqual(text, ["Recovered"]);
 });
 
-test("buffered tools from a failed attempt are never executed or duplicated", async () => {
+test("an interrupted tool response is neither released for execution nor replayed", async () => {
   let attempts = 0;
   const run = createHttpTransport({
     authProvider: async () => auth,
@@ -808,14 +898,8 @@ test("buffered tools from a failed attempt are never executed or duplicated", as
       return attempts === 1 ? interruptedResponse([tool]) : response([tool]);
     },
   });
-  let executed = 0;
-  const outcome = await run({ model: "selected-only", context });
-  for (const call of outcome.toolCalls) {
-    assert.equal(call.id, "call");
-    executed++;
-  }
-  assert.equal(attempts, 2);
-  assert.equal(executed, 1);
+  await assert.rejects(run({ model: "selected-only", context }), (error) => error.cause?.code === "UND_ERR_SOCKET");
+  assert.equal(attempts, 1);
 });
 
 test("partial text remains terminal unless the caller explicitly chooses continuation or restart", async () => {
@@ -912,33 +996,29 @@ test("explicit finite generation policy can disable retries independently of cat
   assert.equal(bodies[1], bodies[2]);
 });
 
-test("temporary HTTP and framed service rejections recover within one finite attempt budget", async () => {
-  const bodies = [];
-  const invocationIds = new Set();
-  const run = createHttpTransport({
-    authProvider: async () => auth,
-    retry: fastRetry,
-    fetchImpl: async (_url, init) => {
-      bodies.push(init.body);
-      const attempt = bodies.length;
-      assert.equal(init.headers["x-amzn-kiro-attempt"], `${attempt};max=3`);
-      assert.equal(init.headers["amz-sdk-request"], `attempt=${attempt}; max=3`);
-      invocationIds.add(init.headers["amz-sdk-invocation-id"]);
-      if (bodies.length === 1)
-        return Response.json({ __type: "ServiceUnavailableException" }, {
-          status: 503, headers: { "retry-after": "0" },
-        });
-      if (bodies.length === 2)
-        return response([frame("InternalServerException", { message: "Temporary service failure" }, "exception")]);
-      return response([frame("assistantResponseEvent", { content: "Recovered" })]);
-    },
-  });
-  const text = [];
-  await run({ model: "selected-only", context, onText: (s) => text.push(s) });
-  assert.equal(bodies.length, 3);
-  assert.equal(new Set(bodies).size, 1);
-  assert.equal(invocationIds.size, 3);
-  assert.deepEqual(text, ["Recovered"]);
+test("temporary HTTP and framed rejections allow one replay, even with a larger metadata budget", async () => {
+  for (const reject of [
+    () => Response.json({ __type: "ServiceUnavailableException" }, { status: 503, headers: { "retry-after": "0" } }),
+    () => response([frame("InternalServerException", { message: "Temporary service failure" }, "exception")]),
+  ]) {
+    const requests = [];
+    const run = createHttpTransport({
+      authProvider: async () => auth,
+      retry: fastRetry,
+      fetchImpl: async (_url, init) => {
+        requests.push(init);
+        return requests.length === 1 ? reject() : response([frame("assistantResponseEvent", { content: "Recovered" })]);
+      },
+    });
+    const text = [];
+    await run({ model: "selected-only", context, onText: (s) => text.push(s) });
+    assert.equal(requests.length, 2);
+    assert.equal(requests[0].body, requests[1].body);
+    assert.notEqual(requests[0].headers["amz-sdk-invocation-id"], requests[1].headers["amz-sdk-invocation-id"]);
+    assert.deepEqual(requests.map(({ headers }) => headers["x-amzn-kiro-attempt"]), ["1;max=2", "2;max=2"]);
+    assert.equal(requests[1].headers["amz-sdk-request"], "attempt=2; max=2");
+    assert.deepEqual(text, ["Recovered"]);
+  }
 });
 
 test("framed model overload error continues published text instead of ending the turn", async () => {
@@ -992,7 +1072,7 @@ test("native provisional text can explicitly reset before same-request recovery"
     onRestart(info) { restarts.push(info); displayed = ""; },
   });
   assert.equal(displayed, "Recovered");
-  assert.deepEqual(restarts, [{ attempt: 2, maxAttempts: 3, delayMs: 0 }]);
+  assert.deepEqual(restarts, [{ attempt: 2, maxAttempts: 2, delayMs: 0 }]);
   assert.equal(bodies[0], bodies[1]);
   assert.deepEqual(outcome.toolCalls.map((call) => call.id), ["final"]);
 });
@@ -1021,7 +1101,7 @@ test("restart callback failure or cancellation prevents any replay", async () =>
   }
 });
 
-test("OMP continuation survives repeated partial failures and preserves completed tools exactly once", async () => {
+test("explicit unmetered continuation preserves completed tools exactly once", async () => {
   const completed = {
     ...context,
     messages: [
@@ -1034,18 +1114,17 @@ test("OMP continuation survives repeated partial failures and preserves complete
   const text = [];
   const run = createHttpTransport({
     authProvider: async () => auth,
-    retry: { maxAttempts: null, baseDelayMs: 0, maxDelayMs: 0 },
+    retry: fastRetry,
     fetchImpl: async (_url, init) => {
       bodies.push(JSON.parse(init.body));
-      assert.equal(init.headers["x-amzn-kiro-attempt"], `${bodies.length};max=0`);
-      assert.equal(init.headers["amz-sdk-request"], `attempt=${bodies.length}; max=0`);
-      if (bodies.length <= 5) {
+      assert.equal(init.headers["x-amzn-kiro-attempt"], `${bodies.length};max=2`);
+      assert.equal(init.headers["amz-sdk-request"], `attempt=${bodies.length}; max=2`);
+      if (bodies.length === 1) {
         return interruptedResponse([
           frame("assistantResponseEvent", { content: `part${bodies.length} ` }),
           frame("toolUseEvent", { toolUseId: "discard", name: "read", input: '{"path":' }),
         ]);
       }
-      if (bodies.length === 6) throw disconnected();
       return response([
         frame("assistantResponseEvent", { content: "done" }),
         frame("toolUseEvent", { toolUseId: "new-tool", name: "read", input: '{"path":"b"}', stop: true }),
@@ -1057,9 +1136,8 @@ test("OMP continuation survives repeated partial failures and preserves complete
     context: completed, continuePartial: true, onText: (fragment) => text.push(fragment),
     modelRequestFieldsSchema: effortSchema, reasoning: "high",
   });
-  assert.equal(text.join(""), "part1 part2 part3 part4 part5 done");
-  assert.equal(bodies.length, 7, "transport recovery is not limited by the host's three retries");
-  assert.deepEqual(bodies[5], bodies[6], "no-output outage retries the identical continuation body");
+  assert.equal(text.join(""), "part1 done");
+  assert.equal(bodies.length, 2);
   for (const [index, body] of bodies.entries()) {
     assert.equal(body.profileArn, auth.profile_arn);
     assert.deepEqual(body.additionalModelRequestFields, { output_config: { effort: "high" } });
@@ -1085,34 +1163,27 @@ test("OMP continuation survives repeated partial failures and preserves complete
   }, "wire-only continuation does not mutate host history");
 });
 
-test("generation waits through an offline outage longer than three default retry periods", async (t) => {
+test("an offline generation stops after its single default retry", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
-  const bodies = [];
-  const notices = [];
+  const bodies = [], notices = [];
   const run = createHttpTransport({
     authProvider: async () => auth,
     fetchImpl: async (_url, init) => {
       bodies.push(init.body);
-      if (bodies.length <= 4)
-        throw Object.assign(new TypeError("fetch failed"), { cause: Object.assign(new Error("offline"), { code: "ENOTFOUND" }) });
-      return response([frame("assistantResponseEvent", { content: "Online" })]);
+      throw Object.assign(new TypeError("fetch failed"), { cause: Object.assign(new Error("offline"), { code: "ENOTFOUND" }) });
     },
   });
-  const text = [];
-  const pending = run({ model: "selected-only", context, onRetry: (info) => notices.push(info),
-    onText: (fragment) => text.push(fragment) });
-  for (let attempt = 1; attempt <= 4; attempt++) {
-    await new Promise(setImmediate);
-    assert.equal(bodies.length, attempt);
-    t.mock.timers.tick(30_000);
-  }
+  const pending = assert.rejects(run({
+    model: "selected-only", context, onRetry: (info) => notices.push(info),
+    onText: () => assert.fail("retry notices must not enter model text"),
+  }), /fetch failed/);
+  await new Promise(setImmediate);
+  assert.equal(bodies.length, 1);
+  t.mock.timers.tick(30_000);
   await pending;
-  assert.equal(bodies.length, 5);
-  assert.equal(new Set(bodies).size, 1);
-  assert.deepEqual(text, ["Online"], "retry notices never enter model text");
-  assert.deepEqual(notices.map(({ delayMs, maxAttempts }) => [delayMs, maxAttempts]),
-    Array.from({ length: 4 }, () => [30_000, null]));
-  assert.ok(!JSON.stringify(notices).includes(auth.access_token));
+  assert.equal(bodies.length, 2);
+  assert.equal(bodies[0], bodies[1]);
+  assert.deepEqual(notices, [{ attempt: 2, maxAttempts: 2, delayMs: 30_000 }]);
 });
 
 test("long recovery reloads expired authentication without changing account, region, body or model", async (t) => {
@@ -1129,19 +1200,16 @@ test("long recovery reloads expired authentication without changing account, reg
     fetchImpl: async (_url, init) => {
       tokens.push(init.headers.authorization);
       bodies.push(init.body);
-      if (bodies.length <= 4) throw disconnected();
+      if (bodies.length === 1) return new Response(null, { status: 503, headers: { "retry-after": "120" } });
       return response([frame("assistantResponseEvent", { content: "Online" })]);
     },
   });
   const pending = run({ model: "selected-only", context });
-  for (let attempt = 1; attempt <= 4; attempt++) {
-    await new Promise(setImmediate);
-    t.mock.timers.tick(30_000);
-  }
+  await new Promise(setImmediate);
+  t.mock.timers.tick(120_000);
   await pending;
   assert.equal(reads, 2);
-  assert.deepEqual(tokens, ["Bearer old-token", "Bearer old-token",
-    "Bearer refreshed-token", "Bearer refreshed-token", "Bearer refreshed-token"]);
+  assert.deepEqual(tokens, ["Bearer old-token", "Bearer refreshed-token"]);
   assert.equal(new Set(bodies).size, 1);
 });
 
@@ -1835,7 +1903,7 @@ test("a metered cut never releases an unconfirmed or partial tool handoff, and C
   }
 });
 
-test("metered partial text can continue with a distinct request and never reattaches prior images or failed tools", async () => {
+test("explicit unmetered continuation never reattaches prior images or failed tools", async () => {
   const userImage = image("image/png", "user image");
   const toolImage = image("image/gif", "tool image");
   const messages = [
@@ -1850,7 +1918,7 @@ test("metered partial text can continue with a distinct request and never reatta
     fetchImpl: async (_url, init) => {
       bodies.push(init.body);
       if (bodies.length === 1) return interruptedResponse([
-        frame("assistantResponseEvent", { content: "Partial " }), toolFrame("discard"), billingFrame,
+        frame("assistantResponseEvent", { content: "Partial " }), toolFrame("discard"),
       ]);
       return response([frame("assistantResponseEvent", { content: "rest" }), endTurn]);
     },
@@ -1860,7 +1928,6 @@ test("metered partial text can continue with a distinct request and never reatta
   });
   assert.equal(bodies.length, 2);
   assert.deepEqual(text, ["Partial ", "rest"]);
-  assert.deepEqual(result.usage.credits, { cost: 0.5 });
   assert.equal(result.stopReason, "stop");
   assert.equal(result.toolCalls, undefined);
   const first = JSON.parse(bodies[0]).conversationState.currentMessage;
@@ -1875,21 +1942,25 @@ test("metered partial text can continue with a distinct request and never reatta
   assert.ok(![userImage.data, toolImage.data, "discard"].some((value) => bodies[1].includes(value)));
 });
 
-test("a terminal later continuation failure retains the billed guard for OMP's outer retry loop", async () => {
-  let attempts = 0;
-  const run = createHttpTransport({
-    authProvider: async () => auth,
-    retry: { ...fastRetry, maxAttempts: 2 },
-    fetchImpl: async () => {
-      if (++attempts === 1) return interruptedResponse([
-        frame("assistantResponseEvent", { content: "Committed" }), billingFrame,
-      ]);
-      throw disconnected();
-    },
-  });
-  await assert.rejects(run({ model: "model", context, continuePartial: true }), (error) =>
-    error.metered === true && error.cause?.code === "UND_ERR_SOCKET");
-  assert.equal(attempts, 2);
+test("even explicit continuation cannot replay metered text, including zero or unknown charges", async () => {
+  for (const [unit, usage, expected] of [["credit", 0.5, 0.5], ["credits", 0, 0], ["future", 1, undefined]]) {
+    let attempts = 0;
+    const run = createHttpTransport({
+      authProvider: async () => auth, retry: fastRetry,
+      fetchImpl: async () => {
+        attempts++;
+        return interruptedResponse([
+          frame("assistantResponseEvent", { content: "Committed" }), frame("meteringEvent", { usage, unit }),
+        ]);
+      },
+    });
+    await assert.rejects(run({ model: "model", context, continuePartial: true }), (error) => {
+      assert.equal(error.metered, true);
+      assert.equal(error.usage?.credits?.cost, expected);
+      return error.cause?.code === "UND_ERR_SOCKET";
+    });
+    assert.equal(attempts, 1);
+  }
 });
 
 test("a distinct continuation also fails before send if committed text overflows the conversation budget", async () => {
@@ -1899,14 +1970,12 @@ test("a distinct continuation also fails before send if committed text overflows
     retry: fastRetry,
     fetchImpl: async () => {
       attempts++;
-      return interruptedResponse([frame("assistantResponseEvent", { content: "a".repeat(4200) }), billingFrame]);
+      return interruptedResponse([frame("assistantResponseEvent", { content: "a".repeat(4200) })]);
     },
   });
   await assert.rejects(run({ model: "model", context, contextWindow: 1000, continuePartial: true }), (error) => {
     assert.equal(error.contextOverflow, true);
-    assert.equal(error.metered, true);
     assert.match(error.message, /^Kiro prompt is too long/);
-    assert.deepEqual(error.usage.credits, { cost: 0.5 });
     return true;
   });
   assert.equal(attempts, 1);

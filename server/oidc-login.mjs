@@ -216,7 +216,7 @@ async function post(base, stage, body, opts, deadline = Infinity) {
   const expiry = Number.isFinite(remaining) ? AbortSignal.timeout(Math.max(1, remaining)) : undefined;
   const signal = expiry && opts.signal ? AbortSignal.any([opts.signal, expiry]) : expiry ?? opts.signal;
   let attempt = 0;
-  const maxAttempts = retryPolicy(opts.retry).maxAttempts ?? 0;
+  const { maxAttempts } = retryPolicy(opts.retry);
   try {
     const responseData = await fetchWithRetry(opts.fetchImpl, base + ROUTES[stage], {
       method: "POST",
@@ -344,9 +344,6 @@ export async function loginDevice({
       "verification_required",
       "Device login requires a verification-instructions callback.",
     );
-  // Interactive login should surface persistent DNS/proxy failures rather than
-  // retrying until the device dialog's outer lifetime expires.
-  opts.retry = { maxAttempts: retryPolicy().maxAttempts ?? 2 };
   const registration = await post(
     base,
     "registration",

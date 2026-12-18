@@ -49,7 +49,7 @@ export function createKiroWebClient({
     const id = randomUUID();
     const body = JSON.stringify({ jsonrpc: "2.0", id, method, ...(params ? { params } : {}) });
     let attempt = 0;
-    const maxAttempts = retryPolicy(retry).maxAttempts ?? 0;
+    const { maxAttempts } = retryPolicy(retry);
     try {
       const payload = await fetchWithRetry(fetchImpl, new URL("mcp", kiroEndpoint(auth)), {
         method: "POST",

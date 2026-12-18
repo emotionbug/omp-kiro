@@ -3,6 +3,7 @@ import { DEFAULT_ACCOUNT, kiroAccountTargets } from "./accounts.mjs";
 import { closeSession, openKiro } from "./bridge.mjs";
 import { discoverHttpModels } from "./http.mjs";
 import { runKiroLoginCommand } from "./login.mjs";
+import { kiroModelLabel } from "./model-catalog.mjs";
 import { fetchKiroUsage } from "./usage.mjs";
 import { fetchKiroProfileUsage, listKiroProfiles, selectKiroProfile } from "./profiles.mjs";
 import { USAGE_CACHE_TTL_MS } from "./usage-cache.mjs";
@@ -48,6 +49,12 @@ export function getKiroCommands({ transport = "http" } = {}) {
     ...(transport === "http"
       ? [
           {
+            name: "kiro-cost",
+            description: "Show session credits, cache hits and retries, including background calls",
+            argumentHint: "[count]",
+            kind: "action",
+          },
+          {
             name: "kiro-login",
             description: "Sign in to a Kiro account with private device verification dialogs",
             kind: "action",
@@ -90,6 +97,59 @@ export function getKiroCommands({ transport = "http" } = {}) {
 
 function singleLine(value) {
   return String(value).replace(/\p{Cc}/gu, " ");
+}
+
+function costText(session, args) {
+  const count = String(args ?? "").trim() || "10";
+  if (!/^(?:[1-9]\d?|100)$/.test(count))
+    throw new KiroCommandError("Usage: /kiro-cost [count] (1–100)", { code: "invalid_arguments" });
+  const limit = Number(count);
+  // A side call that finishes after the leaf moves is in the session journal,
+  // not on the active branch. It still incurred real costs.
+  const entries = session.getEntries();
+  const rows = [];
+  let requests = 0, retries = 0, credits = 0, unknown = 0;
+  let hits = 0, prompt = 0, background = 0, predictions = 0;
+  const hitRate = (read, total) => total > 0 ? `${(100 * read / total).toFixed(1)}%` : "—";
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const entry = entries[i];
+    const side = entry.type === "model_usage";
+    if (!side && (entry.type !== "message" || entry.message.role !== "assistant")) continue;
+    const message = side ? entry : entry.message;
+    const attempts = message.usage?.kiroRequests;
+    if (message.api !== "kiro-cli-http" || !Array.isArray(attempts)) continue;
+    if (side) background += attempts.length;
+    if (side && entry.purpose === "composer-prediction") predictions += attempts.length;
+    for (let j = attempts.length - 1; j >= 0; j--) {
+      const request = attempts[j];
+      requests++;
+      if (j > 0) retries++;
+      const known = Number.isFinite(request.credits);
+      if (known) credits += request.credits;
+      else unknown++;
+      // Do not treat missing cache counters as measured misses.
+      const total = request.input + request.cacheRead + request.cacheWrite;
+      if (Number.isFinite(total) && total > 0) {
+        hits += request.cacheRead;
+        prompt += total;
+      }
+      if (rows.length < limit) {
+        const model = `${singleLine(request.provider)}/${singleLine(message.model)}`;
+        const purpose = side ? singleLine(entry.purpose) : "chat";
+        const status = `${request.status}${request.httpStatus ? ` ${request.httpStatus}` : ""}`;
+        rows.push(`${model} · ${purpose} · ${status} · ${known ? request.credits : "—"} credits · cache ${hitRate(request.cacheRead, total)} · retry ${j}`);
+      }
+    }
+  }
+  if (!requests) return "No Kiro HTTP requests recorded in this session.";
+  return [
+    `Requests: ${requests} · retries: ${retries} · reported credits: ${unknown === requests ? "—" : Number(credits.toPrecision(12))}` +
+      (unknown ? ` (${unknown} unreported)` : "") + ` · cache ${hitRate(hits, prompt)}`,
+    ...(background ? [`Background requests: ${background}`] : []),
+    ...(predictions ? [`Composer predictions: ${predictions}. To disable: omp config set composer.predictions false`] : []),
+    `Last ${rows.length}, newest first (— = not reported):`,
+    ...rows,
+  ].join("\n");
 }
 
 function usageText(usage) {
@@ -220,10 +280,15 @@ function requireIdle(ctx) {
 }
 
 function modelListText(models, args) {
-  const filter = args.toLowerCase();
-  const selected = models.filter((model) => `${model.id} ${model.name}`.toLowerCase().includes(filter));
-  return selected.length
-    ? selected.map((model) => `${singleLine(model.id)} — ${singleLine(model.name)}`).join("\n")
+  const filter = args.toLowerCase().replaceAll("×", "x");
+  const lines = [];
+  for (const { id, name, premiumMultiplier } of models) {
+    const label = kiroModelLabel(name, premiumMultiplier);
+    if (!filter || `${id} ${label}`.toLowerCase().replaceAll("×", "x").includes(filter))
+      lines.push(`${singleLine(id)} — ${singleLine(label)}`);
+  }
+  return lines.length
+    ? lines.join("\n")
     : "No Kiro models match this filter. Use /kiro-models without a filter to see the full catalog.";
 }
 
@@ -543,7 +608,9 @@ export function registerKiroCommands(pi, { transport = "http", authFile, service
               code: "account_unavailable",
             });
           if (command.name === "kiro-models" && !pinned) await services.syncProfiles?.(ctx.modelRegistry, signal);
-          if (command.name === "kiro-models" && services.refreshManualModels) {
+          if (command.name === "kiro-cost") {
+            result = { title: "Kiro request costs", text: costText(ctx.sessionManager, args) };
+          } else if (command.name === "kiro-models" && services.refreshManualModels) {
             const models = await services.refreshManualModels(pinned?.target.provider, signal);
             result = { title: "Kiro models", text: models.length ? modelListText(models, String(args ?? "").trim()) :
               "No Kiro models were available. Sign in with /kiro-login, or check /kiro-accounts for usable profiles." };
@@ -680,6 +747,7 @@ export function registerKiroCommands(pi, { transport = "http", authFile, service
             customType: "kiro-command",
             content: `${result.title}\n\n${result.text}`,
             display: true,
+            excludeFromContext: true,
           },
           { triggerTurn: false },
         );

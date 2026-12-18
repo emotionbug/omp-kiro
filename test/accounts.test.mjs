@@ -596,6 +596,8 @@ test("kiro-http gives a session a profile with credits, fails over on a quota re
   assert.equal(first.type, "done");
   assert.deepEqual(first.message.content, [{ type: "text", text: "answer from personal" }]);
   assert.equal(first.message.kiroRoute, "kiro-work-personal01");
+  assert.deepEqual(first.message.usage.kiroRequests.map(({ provider, httpStatus }) => [provider, httpStatus]),
+    [["kiro-work-team02", 402], ["kiro-work-personal01", 200]]);
   // The default profile had no credits; the team profile refused before billing.
   assert.deepEqual(calls.filter(([operation]) => operation === "GenerateAssistantResponse").map(([, arn]) => arn),
     [TEAM_ARN, PERSONAL_ARN]);
@@ -623,6 +625,35 @@ test("kiro-http gives a session a profile with credits, fails over on a quota re
   assert.equal(count("GetUsageLimits"), 3);
   await other.commands.get("kiro-status").handler("", { model, sessionManager: { getSessionId: () => "two" } });
   assert.match(other.messages.at(-1).content, /This session's account profile: kiro-work-personal01/);
+});
+
+test("quota failover and outage recovery cannot each claim a separate generation budget", async (t) => {
+  const { authFile } = await stores(t);
+  setEnv(t, "OMP_KIRO_TRANSPORT", "http");
+  setEnv(t, "OMP_KIRO_AUTH_FILE", authFile);
+  setEnv(t, "OMP_KIRO_MODEL_CATALOG_FILE", undefined);
+  setEnv(t, "OMP_KIRO_HTTP_RETRY_BASE_MS", "0");
+  setEnv(t, "OMP_KIRO_HTTP_MAX_ATTEMPTS", "5");
+  setEnv(t, "KIRO_API_KEY", undefined);
+  const sends = [];
+  t.mock.method(globalThis, "fetch", async (_url, init) => {
+    const operation = init.headers["x-amz-target"].split(".").at(-1);
+    if (operation === "ListAvailableModels") return Response.json({ models: [{ modelId: "auto" }] });
+    if (operation === "GetUsageLimits") return usageLimits(5);
+    assert.equal(operation, "GenerateAssistantResponse");
+    sends.push(JSON.parse(init.body).profileArn);
+    if (sends.length === 1) return Response.json({ message: "Monthly quota exhausted" }, { status: 402 });
+    return new Response(null, { status: 503 });
+  });
+  const h = host();
+  await kiroExtension(h.pi);
+  const result = await h.providers.get("kiro-http").streamSimple(
+    { id: "auto", provider: "kiro-http", api: "kiro-cli-http" }, { messages: [{ role: "user", content: "hi" }] },
+  ).result();
+  assert.equal(result.type, "error");
+  assert.equal(sends.length, 2);
+  assert.notEqual(sends[0], sends[1]);
+  assert.equal(result.error.errorStatus, undefined);
 });
 
 test("kiro-http reports the refusal itself when no other profile can take the turn", async (t) => {

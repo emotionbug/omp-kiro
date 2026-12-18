@@ -42,6 +42,8 @@ const UTF8 = new TextEncoder();
 const CONTINUATION_PROMPT = "Please proceed with the task.";
 const CURRENT_TOOL_RESULT_IMAGE = "(see attached image)";
 const HISTORICAL_IMAGE = "(image omitted from history)";
+const READ_TOOLS = new Set(["read", "read_file", "read_files"]);
+const READ_IN_CONTEXT = "[Read already in context]";
 const IMAGE_FORMATS = new Map([
   ["image/jpeg", "jpeg"], ["image/jpg", "jpeg"], ["image/png", "png"],
   ["image/gif", "gif"], ["image/webp", "webp"],
@@ -101,6 +103,29 @@ function truncateToolText(text, totalBytes, limit) {
   return text.slice(0, read) + marker(written);
 }
 
+const isReadPath = (path) => typeof path === "string" && path.length > 0;
+
+function elideRepeatedRead(reads, call, message, result) {
+  if (message.isError || (message.toolName != null && message.toolName !== call.name) ||
+    message.prunedAt != null || message.collapsedStub || message.details?.truncation?.truncated ||
+    (Array.isArray(message.content) && message.content.some((block) => block.type !== "text")) ||
+    result.fullBytes <= READ_IN_CONTEXT.length || result.fullBytes > TOOL_RESULT_MAX_BYTES) return;
+  const args = call.arguments;
+  if (call.name === "read_files") {
+    if (!Array.isArray(args?.paths) || !args.paths.length || !args.paths.every(isReadPath)) return;
+  } else if (!isReadPath(args?.path)) return;
+
+  // Keep inline OMP selectors, ordered path lists and every range/option.
+  // Compare the actual text separately rather than serializing it into the key.
+  const key = JSON.stringify([call.name, Object.keys(args).sort().map((name) => [name, args[name]])]);
+  const previous = reads.get(key);
+  if (previous?.full === result.full) {
+    previous.nextRead = result;
+    result.part.text = READ_IN_CONTEXT;
+  }
+  reads.set(key, result);
+}
+
 const jsonBytes = (value) => Buffer.byteLength(JSON.stringify(value), "utf8");
 
 function enforceRequestBudget({ body, contextWindow, historicalResults, currentResults }) {
@@ -114,7 +139,11 @@ function enforceRequestBudget({ body, contextWindow, historicalResults, currentR
   for (const results of [historicalResults, currentResults]) {
     for (const result of results) {
       if (result.shrunk || result.fullBytes <= TOOL_RESULT_SHRUNK_BYTES) continue;
-      const before = jsonBytes(result.part.text);
+      // If the only full copy must shrink, promote the next occurrence. Its
+      // restored bytes cancel the old full copy, so the net loss is just the
+      // notice. This also holds if continuation forces another budgeting pass.
+      const before = jsonBytes((result.nextRead ?? result).part.text);
+      if (result.nextRead) result.nextRead.part.text = result.full;
       result.part.text = truncateToolText(result.full, result.fullBytes, TOOL_RESULT_SHRUNK_BYTES);
       result.shrunk = true;
       total += jsonBytes(result.part.text) - before;
@@ -197,12 +226,18 @@ function pairToolResults(messages) {
   const called = new Set(messages.flatMap((message) => message.role === "assistant" && Array.isArray(message.content)
     ? message.content.filter((block) => block.type === "toolCall").map((block) => block.id) : []));
   const output = [];
+  const readCalls = new Map();
+  const appendResult = (call, message) => {
+    // A later assistant turn may reuse this ID with different arguments.
+    if (READ_TOOLS.has(call.name)) readCalls.set(output.length, call);
+    output.push(message);
+  };
   let pending = [];
   const flush = () => {
     for (const { call, aborted, after } of pending) {
       const entry = results.get(call.id)?.find((result) => !result.used && result.index > after);
       if (entry) entry.used = true;
-      output.push(entry?.message ?? {
+      appendResult(call, entry?.message ?? {
         role: "toolResult", toolCallId: call.id, toolName: call.name,
         content: aborted ? "aborted" : "No result provided", isError: true,
       });
@@ -224,8 +259,8 @@ function pairToolResults(messages) {
       const slot = pending.findIndex(({ call }) => call.id === message.toolCallId);
       if (slot >= 0) {
         entry.used = true;
+        appendResult(pending[slot].call, message);
         pending.splice(slot, 1);
-        output.push(message);
       } else if (!pending.length && !called.has(message.toolCallId)) {
         // Compaction can drop a call but keep its result: keep what the tool returned as plain user text.
         const text = textContent(message).trim();
@@ -238,14 +273,15 @@ function pairToolResults(messages) {
     } else output.push(message);
   });
   flush();
-  return output;
+  return { transcript: output, readCalls };
 }
 
 function prepareHttpRequest(options) {
   const { model, context, contextWindow, cwd, sessionId, provider = "kiro-http", route, modelRequestFieldsSchema } = options;
   const additionalModelRequestFields = kiroEffortFields(modelRequestFieldsSchema, options);
   const messages = [];
-  const transcript = pairToolResults(context.messages);
+  const { transcript, readCalls } = pairToolResults(context.messages);
+  const reads = new Map();
   const historicalResults = [];
   const currentResults = [];
   const historicalImageUsers = new Set();
@@ -323,7 +359,10 @@ function prepareHttpRequest(options) {
       const full = content || (imageOnly ? (isCurrent ? CURRENT_TOOL_RESULT_IMAGE : HISTORICAL_IMAGE) : "");
       const fullBytes = Buffer.byteLength(full, "utf8");
       const part = { text: truncateToolText(full, fullBytes, TOOL_RESULT_MAX_BYTES) };
-      (isCurrent ? currentResults : historicalResults).push({ part, full, fullBytes, imageOnly });
+      const result = { part, full, fullBytes, imageOnly };
+      const read = readCalls.get(index);
+      if (read) elideRepeatedRead(reads, read, message, result);
+      (isCurrent ? currentResults : historicalResults).push(result);
       previous.userInputMessageContext.toolResults.push({
         toolUseId: wireToolUseId(message.toolCallId),
         content: [part],
@@ -525,7 +564,7 @@ const PROFILE_LIMITS = new Set([
   "USAGE_LIMIT_REACHED", "OVERAGE_REQUEST_LIMIT_EXCEEDED",
 ]);
 
-function isTransientHttpError(error) {
+export function isTransientHttpError(error) {
   if (error?.contextOverflow) return false;
   if (isTransientNetworkError(error)) return true;
   if (!(error instanceof KiroHttpError)) return false;
@@ -573,6 +612,12 @@ function continueHttpRequest(prepared, text) {
   enforceRequestBudget(prepared);
 }
 
+// Discovery and credential refresh can have a larger finite budget. Inference
+// gets at most one retry, even when the environment permits more for metadata.
+export function generationAttempts(retry) {
+  return Math.min(2, retryPolicy(retry).maxAttempts);
+}
+
 export function createHttpTransport({
   fetchImpl = defaultFetch,
   authProvider = loadKiroServiceAuth,
@@ -583,7 +628,7 @@ export function createHttpTransport({
 } = {}) {
   return async function runHttpTurn({
     model, context, contextWindow, cwd, signal, onText = () => {}, onReasoning = () => {}, sessionId, retry: turnRetry,
-    onRestart, continuePartial = false, onRetry, acceptEmptyResponse = false,
+    onRestart, continuePartial = false, onRetry, onAttempt, acceptEmptyResponse = false,
     modelRequestFieldsSchema, reasoning, disableReasoning, forceReasoningOff, hideThinkingSummary, maxTokens, modelMaxTokens,
   }) {
     signal?.throwIfAborted();
@@ -595,19 +640,15 @@ export function createHttpTransport({
     if (continuePartial && onRestart)
       throw new KiroHttpError("Choose committed-text continuation or provisional-text restart, not both.");
     const policy = turnRetry ?? retry;
+    const maxAttempts = generationAttempts(policy);
     let auth = await authProvider({ signal, fetchImpl, retry: policy });
     signal?.throwIfAborted();
     if (auth.kind !== "api-key" && auth.profile_arn) body.profileArn = auth.profile_arn;
     let requestBody = JSON.stringify(body);
-    const maxAttempts = retryPolicy(policy).maxAttempts ?? 0;
     let attempt = 0;
     let attemptText = "";
-    let attemptReasoned = false;
-    let attemptMetered = false;
-    let turnMetered = false;
-    // A continuation is a distinct request, but its credits belong to the same OMP turn.
-    let credits;
-    let upstreamModel;
+    let outputStarted = false;
+    let metered = false;
     return retryOperation(async () => {
       // Refresh can itself wait through an outage; do it outside socket timeout.
       auth = await refreshExpiredKiroAuth(auth, { signal, fetchImpl, retry: policy, authProvider });
@@ -616,6 +657,11 @@ export function createHttpTransport({
       const reasoningBlocks = [];
       let thinking;
       let tokens;
+      let credits;
+      let upstreamModel;
+      let dispatched = false;
+      let completed = false;
+      let httpStatus;
       let contextTokens;
       let responseId;
       let refusal;
@@ -633,12 +679,13 @@ export function createHttpTransport({
         if (stopReason === "toolUse" && !toolCalls.length)
           throw new KiroHttpError("Kiro reported TOOL_USE without a tool call.", { code: "InvalidToolStop" });
         if (!toolCalls.length && !/\S/.test(attemptText) && !(acceptEmptyResponse && stopReason === "stop")) {
-          if (attemptMetered)
+          if (metered)
             throw new KiroHttpError("Kiro returned no usable metered response.", { code: "EmptyMeteredResponse" });
           throw new KiroHttpError("Kiro returned no final text or tool calls.", { code: "EmptyResponse" });
         }
         endThinking();
         const usage = finalUsage(tokens, contextTokens, credits);
+        completed = true;
         return {
           ...(toolCalls.length ? { toolCalls } : {}),
           ...(usage ? { usage } : {}),
@@ -654,24 +701,21 @@ export function createHttpTransport({
         onReasoning({ type: "end", block });
       };
       try {
-      const response = await abortableRequest(() => fetchImpl(endpointFor(auth), {
-        method: "POST",
-        redirect: "error",
-        signal: request.signal,
-        headers: kiroCliServiceHeaders("GenerateAssistantResponse", auth.access_token, { attempt: ++attempt, maxAttempts }),
-        body: requestBody,
-      }), request.signal);
+      const response = await abortableRequest(() => {
+        const url = endpointFor(auth);
+        const headers = kiroCliServiceHeaders("GenerateAssistantResponse", auth.access_token, { attempt: ++attempt, maxAttempts });
+        dispatched = true;
+        return fetchImpl(url, { method: "POST", redirect: "error", signal: request.signal, headers, body: requestBody });
+      }, request.signal);
+      httpStatus = response.status;
       request.touch();
       if (!response.ok) throw await httpResponseError(response, auth, request.signal);
       responseId = response.headers.get("x-amzn-requestid") ?? response.headers.get("x-amz-request-id");
       for await (const { headers, data } of decodeEventStream(response.body, request.signal, request.touch)) {
         const kind = headers[":message-type"];
         const event = headers[":event-type"];
-        if (kind === "event" && event === "meteringEvent") {
-          // Even an unrecognized unit acknowledges billing and forbids identical replay.
-          attemptMetered = true;
-          turnMetered = true;
-        }
+        // An unknown unit or malformed amount still rules out *any* further attempt.
+        if (kind === "event" && event === "meteringEvent") metered = true;
         if (!data || typeof data !== "object" || Array.isArray(data))
           throw new KiroHttpError("Invalid Kiro event payload.", { code: "InvalidEvent" });
         if (kind === "exception" || kind === "error" || (kind === "event" && STREAM_ERRORS.has(event))) {
@@ -713,6 +757,7 @@ export function createHttpTransport({
           if (typeof data.content === "string" && data.content) {
             outputEnded = false;
             endThinking();
+            outputStarted = true;
             attemptText += data.content;
             onText(data.content);
           }
@@ -727,7 +772,7 @@ export function createHttpTransport({
             if (!thinking) {
               thinking = { type: "thinking", thinking: "" };
               reasoningBlocks.push(thinking);
-              attemptReasoned = true;
+              outputStarted = true;
               onReasoning({ type: "start", block: thinking });
             }
             thinking.thinking += text;
@@ -740,14 +785,14 @@ export function createHttpTransport({
             endThinking();
             const block = { type: "redactedThinking", data: redactedContent };
             reasoningBlocks.push(block);
-            attemptReasoned = true;
+            outputStarted = true;
             onReasoning({ type: "redacted", block });
           }
         } else if (event === "toolUseEvent") {
+          outputStarted = true;
           outputEnded = false;
           endThinking();
-          // Tools stay buffered until this entire attempt decodes and validates.
-          // Retrying here cannot repeat a tool execution in the host.
+          // Incomplete tool calls never reach the host.
           const id = data.toolUseId;
           if (typeof id !== "string" || !id)
             throw new KiroHttpError("Kiro tool event omitted its toolUseId.");
@@ -815,16 +860,18 @@ export function createHttpTransport({
       if (refusal) throw refusal;
       return finish();
       } catch (cause) {
-        const error = refusal ?? cause;
+        const error = refusal ?? (metered && !(cause instanceof Error)
+          ? new KiroHttpError("Kiro did not finish the billed response.") : cause);
         // Only a transport cut after an explicit, validated stop can count as
         // complete. A paid but unfinished attempt may not release buffered tools.
-        if (attemptMetered && outputEnded && !signal?.aborted &&
+        if (metered && outputEnded && !signal?.aborted &&
           (isTransientNetworkError(error) || error?.message === "Truncated AWS event stream") &&
           (stopReason === "toolUse" ? calls.size > 0 && stoppedCalls === calls.size :
             (!calls.size || stopReason === "length") && /\S/.test(attemptText))) {
           return finish();
         }
         if (error instanceof Error && !signal?.aborted) {
+          if (metered) error.metered = true;
           const usage = finalUsage(tokens, contextTokens, credits);
           if (usage) error.usage = usage;
           if (responseId) error.responseId = safeMessage(responseId, auth);
@@ -843,13 +890,22 @@ export function createHttpTransport({
         throw error;
       } finally {
         request.close();
+        if (dispatched && onAttempt) {
+          // Retain only reported counters: absent fields are not zeroes. Never
+          // put request bodies, upstream error text or credentials in the log.
+          onAttempt({
+            provider: route ?? provider,
+            status: completed ? "done" : signal?.aborted ? "aborted" : "error",
+            httpStatus, outputStarted, metered, credits, ...tokens,
+          });
+        }
       }
     }, {
       signal,
-      retry: policy,
+      retry: { ...policy, maxAttempts },
       shouldRetry(error) {
-        if (attemptMetered && !(continuePartial && attemptText.trim())) return false;
-        if ((attemptText || attemptReasoned) && !continuePartial && typeof onRestart !== "function") return false;
+        if (metered) return false;
+        if (outputStarted && !(continuePartial && attemptText.trim()) && typeof onRestart !== "function") return false;
         return isTransientHttpError(error);
       },
       async onRetry(info) {
@@ -860,19 +916,8 @@ export function createHttpTransport({
         if (onRetry) await onRetry(info);
         signal?.throwIfAborted();
         attemptText = "";
-        attemptReasoned = false;
-        attemptMetered = false;
+        outputStarted = false;
       },
-    }).catch((error) => {
-      // The outer OMP retry loop must not replay this turn either, including
-      // when a distinct continuation failed after an earlier paid attempt.
-      if (turnMetered && !signal?.aborted) {
-        const billedError = error instanceof Error ? error : new KiroHttpError("Kiro did not finish the billed response.");
-        billedError.metered = true;
-        if (!billedError.usage && credits !== undefined) billedError.usage = finalUsage(undefined, undefined, credits);
-        throw billedError;
-      }
-      throw error;
     });
   };
 }
@@ -936,6 +981,8 @@ export async function discoverHttpModels({
           ? model.modelName : model.modelId,
         ...(Number.isSafeInteger(inputLimit) && inputLimit > 0 ? { contextWindow: inputLimit } : {}),
         ...(maxTokens !== undefined ? { maxTokens } : {}),
+        ...(model.rateUnit === "Credit" && Number.isFinite(model.rateMultiplier) && model.rateMultiplier >= 0
+          ? { premiumMultiplier: model.rateMultiplier } : {}),
         ...(Array.isArray(model.supportedInputTypes) ? {
           supportedInputTypes: model.supportedInputTypes.filter((type) => typeof type === "string" && type.trim()),
         } : {}),

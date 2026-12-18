@@ -2,6 +2,7 @@ import { DEFAULT_ACCOUNT, kiroAccountTargets } from "./accounts.mjs";
 import { authFilePath, listKiroAccounts, pinnedKiroAuth, readCachedKiroModels, saveCachedKiroModels } from "./auth.mjs";
 import { kiroOutputLimit, kiroThinkingConfig } from "./effort.mjs";
 import { discoverHttpModels } from "./http.mjs";
+import { kiroModelLabel } from "./model-catalog.mjs";
 import { listKiroProfiles } from "./profiles.mjs";
 
 function routeOptions(target, signal, useEnv) {
@@ -12,8 +13,7 @@ export function cachedKiroRouteModels(target, { signal, useEnv = target.account 
   return readCachedKiroModels(routeOptions(target, signal, useEnv));
 }
 
-// A single unreachable route must not keep the rest of an inventory waiting
-// on the transport's unbounded generation retry policy.
+// Bound each route lookup independently of the HTTP backoff.
 function lookupSignal(signal) {
   const timeout = AbortSignal.timeout(10_000);
   return signal ? AbortSignal.any([signal, timeout]) : timeout;
@@ -42,11 +42,14 @@ export function pooledKiroModelRows(catalogs) {
 }
 
 export function providerModels(models, transport, label) {
-  return models.map(({ id, name, contextWindow, maxTokens, additionalModelRequestFieldsSchema, supportedInputTypes }) => {
+  return models.map((model) => {
+    const { id, name, contextWindow, maxTokens, additionalModelRequestFieldsSchema, supportedInputTypes } = model;
     const thinking = transport === "http" ? kiroThinkingConfig(additionalModelRequestFieldsSchema) : undefined;
+    const premiumMultiplier = transport === "http" ? model.premiumMultiplier : undefined;
     return {
       id,
-      name: `Kiro · ${label ? `${label} · ` : ""}${name}`,
+      name: `Kiro · ${label ? `${label} · ` : ""}${kiroModelLabel(name, premiumMultiplier)}`,
+      ...(premiumMultiplier !== undefined ? { premiumMultiplier } : {}),
       reasoning: Boolean(thinking),
       ...(thinking ? { thinking } : {}),
       input: transport === "http" && supportedInputTypes?.includes("IMAGE") ? ["text", "image"] : ["text"],

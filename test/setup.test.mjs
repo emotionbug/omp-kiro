@@ -94,6 +94,25 @@ test("HTTP setup refreshes native effort choices while retaining a supported use
   assert.equal(previous.models[0].thinkingOptions[1].id, "xhigh");
 });
 
+test("Passession setup refreshes generated Kiro credit rates without relabeling user models", () => {
+  const previous = {
+    extends: "omp", env: { OMP_KIRO_TRANSPORT: "http" },
+    models: [
+      { id: "kiro-http/a", label: "Kiro · A" },
+      { id: "kiro-http/b", label: "Kiro · B · 2× credit rate" },
+      { id: "kiro-http/c", label: "My C" },
+    ],
+  };
+  const { models } = prepareHttpProfile(previous, "/accounts.sqlite3", {
+    catalog: [
+      { id: "a", name: "Kiro · A · 1.25× credit rate" },
+      { id: "b", name: "Kiro · B" },
+      { id: "c", name: "Kiro · C · 3× credit rate" },
+    ],
+  });
+  assert.deepEqual(models.map(({ label }) => label), ["Kiro · A · 1.25× credit rate", "Kiro · B", "My C"]);
+});
+
 test("HTTP setup removes stale effort choices when the catalog no longer advertises controls", () => {
   const previous = {
     extends: "omp",

@@ -593,11 +593,11 @@ test("usage retry exhaustion is finite and permission failures are not retried",
   }
 });
 
-test("default usage recovery survives outages beyond the former total deadline and attempt limit", async (t) => {
+test("an explicit usage retry budget can span a long outage", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   let calls = 0;
   const pending = fetchKiroUsage(options(payload(), {
-    retry: undefined,
+    retry: { maxAttempts: 5 },
     fetchImpl: async () => {
       calls++;
       if (calls <= 4) return new Response(null, { status: 503 });

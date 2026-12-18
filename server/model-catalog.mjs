@@ -37,6 +37,11 @@ export function kiroCatalogAccountId(auth) {
   ])).digest("hex");
 }
 
+// Some host pickers render only the name. Keep the advertised rate out of the cached name.
+export function kiroModelLabel(name, premiumMultiplier) {
+  return premiumMultiplier === undefined ? name : `${name} · ${premiumMultiplier}× credit rate`;
+}
+
 /** Validate real model metadata before publishing or persisting it. */
 export function validateKiroModelRows(models) {
   if (!Array.isArray(models)) throw invalid("contains invalid model metadata");
@@ -44,8 +49,12 @@ export function validateKiroModelRows(models) {
   for (const model of models) {
     // Model labels are rendered directly in the terminal picker.
     if (
-      !record(model) || !onlyKeys(model, ["id", "name", "contextWindow", "maxTokens", "additionalModelRequestFieldsSchema", "supportedInputTypes"]) ||
+      !record(model) || !onlyKeys(model, [
+        "id", "name", "contextWindow", "maxTokens", "additionalModelRequestFieldsSchema", "supportedInputTypes", "premiumMultiplier",
+      ]) ||
       !nonempty(model.id) || !nonempty(model.name) || /[\p{Cc}\p{Cf}]/u.test(model.id + model.name) || ids.has(model.id) ||
+      (Object.hasOwn(model, "premiumMultiplier") &&
+        (!Number.isFinite(model.premiumMultiplier) || model.premiumMultiplier < 0)) ||
       (model.supportedInputTypes !== undefined && (!Array.isArray(model.supportedInputTypes) ||
         !model.supportedInputTypes.every(nonempty))) ||
       ["contextWindow", "maxTokens"].some((key) =>

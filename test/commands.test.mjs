@@ -78,7 +78,7 @@ test("HTTP model catalog uses configured auth provider and filters IDs and names
     requests.push({ url, options });
     return Response.json({
       models: [
-        { modelId: "one", modelName: "First Model" },
+        { modelId: "one", modelName: "First Model", rateUnit: "Credit", rateMultiplier: 1.5 },
         { modelId: "two", modelName: "Other" },
       ],
     });
@@ -87,11 +87,27 @@ test("HTTP model catalog uses configured auth provider and filters IDs and names
     transport: "http",
     authProvider,
   });
-  assert.equal(result.text, "one — First Model");
+  assert.equal(result.text, "one — First Model · 1.5× credit rate");
   assert.equal(requests.length, 1);
   assert.match(String(requests[0].url), /management\.us-east-1\.kiro\.dev/);
   assert.match(requests[0].options.headers["x-amz-target"], /ListAvailableModels/);
   assert.doesNotMatch(result.text, /catalog-secret/);
+});
+
+test("pooled and manual model listings can filter by zero credit rate without pricing unknown models", async () => {
+  const models = async () => [
+    { id: "auto", name: "Auto" },
+    { id: "sample", name: "Sample", premiumMultiplier: 0 },
+  ];
+  for (const services of [{ pool: { models } }, { refreshManualModels: models }]) {
+    const h = host();
+    registerKiroCommands(h.pi, { services });
+    const list = h.commands.get("kiro-models");
+    await list.handler("0x", h.ctx);
+    assert.equal(h.messages.at(-1).message.content, "Kiro models\n\nsample — Sample · 0× credit rate");
+    await list.handler("AUTO", h.ctx);
+    assert.equal(h.messages.at(-1).message.content, "Kiro models\n\nauto — Auto");
+  }
 });
 
 test("ACP invalid metadata still closes the connection", async () => {

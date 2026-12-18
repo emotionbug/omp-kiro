@@ -1,6 +1,7 @@
 import { AssistantMessageEventStream, toolWireSchema } from "@oh-my-pi/pi-ai";
 import { closeSession, discoverModels, runTurn } from "./server/bridge.mjs";
-import { createHttpTransport } from "./server/http.mjs";
+import { createHttpTransport, generationAttempts, isKiroQuotaError, isTransientHttpError } from "./server/http.mjs";
+import { registerKiroCompaction } from "./server/compaction.mjs";
 import { registerKiroCommands } from "./server/commands.mjs";
 import { abortableRequest, isTransientNetworkError, isTlsError } from "./server/network.mjs";
 import { registerKiroWebSearch } from "./server/web.mjs";
@@ -47,12 +48,10 @@ function streamKiro(model, context, options = {}, transport, route) {
     let textIndex;
     let thinking;
     let thinkingIndex;
-    // Once output is shown, a refused profile can no longer be swapped out.
-    let published = false;
-    const append = (block) => {
-      published = true;
-      return message.content.push(block) - 1;
-    };
+    // OMP journals auxiliary calls (including composer predictions) with just
+    // the model and its usage. Keep the same request ledger on both paths.
+    const requests = transport === "http" ? [] : undefined;
+    const append = (block) => message.content.push(block) - 1;
     const endText = () => {
       if (!text) return;
       stream.push({ type: "text_end", contentIndex: textIndex, content: text.text, partial: message });
@@ -76,6 +75,8 @@ function streamKiro(model, context, options = {}, transport, route) {
         })),
       } : context;
       const excluded = new Set();
+      // A profile refusal and an in-place recovery spend the same send budget.
+      const maxAttempts = transport === "http" ? generationAttempts() : 1;
       let refusal;
       let outcome;
       for (;;) {
@@ -109,7 +110,8 @@ function streamKiro(model, context, options = {}, transport, route) {
               maxTokens: options.maxTokens,
               hideThinkingSummary: options.hideThinkingSummary,
               acceptEmptyResponse: options.acceptEmptyResponse,
-              continuePartial: true,
+              retry: { maxAttempts: maxAttempts - requests.length },
+              onAttempt: (attempt) => requests.push(attempt),
               modelRequestFieldsSchema,
               reasoning: useMinimumEffort ? thinkingConfig.efforts[0] : options.reasoning,
               disableReasoning: off && !useMinimumEffort,
@@ -147,7 +149,9 @@ function streamKiro(model, context, options = {}, transport, route) {
             },
           });
         } catch (error) {
-          if (published || options.signal?.aborted || !lease.refused || !(await lease.refused(error)))
+          const last = requests?.at(-1);
+          if (options.signal?.aborted || last?.outputStarted || last?.metered ||
+              !lease.refused || !(await lease.refused(error)) || requests.length >= maxAttempts)
             throw error;
           excluded.add(lease.id);
           refusal = error;
@@ -174,6 +178,7 @@ function streamKiro(model, context, options = {}, transport, route) {
       }
       if (outcome.usage) message.usage = outcome.usage;
       else if (transport === "http") message.usage.tokensMissing = true;
+      if (requests?.length) message.usage.kiroRequests = requests;
       if (outcome.responseId) message.responseId = outcome.responseId;
       if (outcome.upstreamModel) message.upstreamModel = outcome.upstreamModel;
       if (outcome.stopDetails) message.stopDetails = outcome.stopDetails;
@@ -183,8 +188,10 @@ function streamKiro(model, context, options = {}, transport, route) {
       endText();
       endThinking();
       message.stopReason = options.signal?.aborted ? "aborted" : "error";
-      const billedFailure = transport === "http" && message.stopReason === "error" &&
-        error?.metered;
+      const last = requests?.at(-1);
+      const failed = last?.status === "error" && message.stopReason === "error";
+      const terminal = failed && (last.metered || last.outputStarted || isTransientHttpError(error));
+      const quota = failed && isKiroQuotaError(error);
       if (transport === "http") {
         if (error?.stopDetails) message.stopDetails = error.stopDetails;
         if (error?.responseId) message.responseId = error.responseId;
@@ -193,21 +200,27 @@ function streamKiro(model, context, options = {}, transport, route) {
           // Failed-attempt input counts can independently trigger host
           // compaction. Keep output and credits without that replay cue.
           const input = usage.input + usage.cacheRead + usage.cacheWrite;
-          message.usage = billedFailure && model.contextWindow > 0 &&
+          message.usage = terminal && model.contextWindow > 0 &&
             Math.max(usage.contextTokens ?? 0, input) > model.contextWindow
             ? { ...usage, input: 0, cacheRead: 0, cacheWrite: 0, contextTokens: undefined }
             : usage;
-        } else if (published || billedFailure) message.usage.tokensMissing = true;
+        } else if (last?.outputStarted || last?.metered) message.usage.tokensMissing = true;
+        if (last) message.usage.kiroRequests = requests;
         if (error?.upstreamModel) message.upstreamModel = error.upstreamModel;
         // Both OMP 18.22.1 and upstream classify "prompt is too long" as
         // context overflow, but an HTTP 429 status vetoes that text evidence.
-        if (!error?.contextOverflow && !billedFailure && Number.isFinite(error?.status))
+        if (!error?.contextOverflow && !terminal && !quota && Number.isFinite(error?.status))
           message.errorStatus = error.status;
+        if (quota) message.errorClassificationMessage = "Kiro account quota exhausted.";
       }
-      // OMP can replay context overflows too. Do not hand it any retry
-      // evidence after billing, even when a distinct continuation overflowed.
-      if (billedFailure)
+      // OMP also classifies errors from their text. Keep status codes and retry
+      // hints out of terminal errors; the actual HTTP status is in /kiro-cost.
+      if (terminal && last.metered)
         message.errorMessage = "Kiro did not finish the billed response. It was not replayed.";
+      else if (terminal && last.outputStarted)
+        message.errorMessage = "Kiro did not finish the partial response. It was not replayed.";
+      else if (terminal)
+        message.errorMessage = "Kiro generation failed. Request attempt limit reached. See /kiro-cost.";
       else if (error?.contextOverflow)
         message.errorMessage = error.message;
       else if (transport === "http" && !options.signal?.aborted && isTransientNetworkError(error))
@@ -216,7 +229,7 @@ function streamKiro(model, context, options = {}, transport, route) {
         message.errorMessage = "Kiro TLS certificate verification failed; check the approved CA configuration.";
       else
         message.errorMessage = error instanceof Error ? error.message : String(error);
-      if (transport === "http" && !billedFailure && !error?.contextOverflow &&
+      if (transport === "http" && !terminal && !quota && !error?.contextOverflow &&
           Number.isFinite(error?.retryAfterMs) && error.retryAfterMs >= 0)
         message.errorMessage += ` retry-after-ms=${Math.ceil(error.retryAfterMs)}`;
       stream.push({ type: "error", reason: message.stopReason, error: message });
@@ -321,6 +334,7 @@ export default async function kiroExtension(pi) {
     registerKiroCommands(pi, { transport, services: {} });
     return;
   }
+  await registerKiroCompaction(pi, routes);
   const discovery = process.env.OMP_KIRO_DISCOVERY;
   if (discovery !== undefined && discovery !== "manual" && discovery !== "automatic")
     throw new Error("OMP_KIRO_DISCOVERY must be manual or automatic");

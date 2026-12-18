@@ -748,10 +748,14 @@ async function reasoningProvider(t, responses, { maxAttempts = "3", contextWindo
     requests.push(JSON.parse(init.body));
     return responses.shift();
   });
-  const h = registrationHost();
+  const h = profileCommandHost();
   await kiroExtension(h.pi);
   return {
     requests,
+    async cost(entries, args = "") {
+      await h.commands.get("kiro-cost").handler(args, { ...h.ctx, sessionManager: { getEntries: () => entries } });
+      return h.messages.at(-1);
+    },
     stream: (context, options) => h.providers.get("kiro-http").streamSimple({ ...cachedModel, contextWindow }, context, options),
   };
 }
@@ -867,7 +871,7 @@ test("socket failure and cancellation close open reasoning and text blocks exact
   const failed = await failedStream.result();
   assert.equal(failed.type, "error");
   assert.equal(failed.error.stopReason, "error");
-  assert.match(failed.error.errorMessage, /Kiro HTTP network error/);
+  assert.match(failed.error.errorMessage, /partial response.*not replayed/);
   assert.deepEqual(lifecycle(failedStream.events), [
     "start",
     ["thinking_start", 0], ["thinking_delta", 0, "Half"], ["thinking_end", 0, "Half"],
@@ -892,41 +896,84 @@ test("socket failure and cancellation close open reasoning and text blocks exact
   ]);
 });
 
-test("a retried attempt opens new reasoning blocks and never signs earlier output", async (t) => {
+test("OMP never auto-continues partial text or reasoning, even without a metering frame", async (t) => {
   const p = await reasoningProvider(t, [
     partialResponse([reasoningEvent({ text: "First" }), reasoningEvent({ signature: "sig-old" }), answer("Hel")]),
+    partialResponse([reasoningEvent({ text: "Second" })]),
+  ]);
+  for (const [index, content] of [
+    [{ type: "thinking", thinking: "First" }, { type: "text", text: "Hel" }],
+    [{ type: "thinking", thinking: "Second" }],
+  ].entries()) {
+    const result = await p.stream(turnContext, { reasoning: "high" }).result();
+    assert.equal(result.type, "error");
+    assert.deepEqual(result.error.content, content);
+    assert.match(result.error.errorMessage, /partial response.*not replayed/);
+    assert.equal(result.error.errorStatus, undefined);
+    assert.equal(p.requests.length, index + 1);
+  }
+});
+
+test("OMP cannot reclassify exhausted generation attempts as a fresh transient error", async (t) => {
+  const p = await reasoningProvider(t, [
+    new Response(null, { status: 503 }),
+    new Response(null, { status: 503, headers: { "retry-after": "30" } }),
+    new Response(answer("unexpected third attempt")),
+  ], { maxAttempts: "5" });
+  const result = await p.stream(turnContext).result();
+  assert.equal(result.type, "error");
+  assert.equal(p.requests.length, 2);
+  assert.equal(result.error.errorStatus, undefined);
+  assert.match(result.error.errorMessage, /attempt limit reached/);
+  assert.doesNotMatch(result.error.errorMessage, /503|network|socket|retry-after|overloaded/i);
+  assert.deepEqual(result.error.usage.kiroRequests.map(({ httpStatus }) => httpStatus), [503, 503]);
+});
+
+test("/kiro-cost includes off-branch composer predictions, not prompts or account quotas", async (t) => {
+  const p = await reasoningProvider(t, [
+    new Response(null, { status: 503 }),
     new Response(Buffer.concat([
-      reasoningEvent({ text: "Second" }), reasoningEvent({ signature: "sig-new" }), answer("lo"),
+      answer("private answer"),
+      frame("metadataEvent", { tokenUsage: { cacheReadInputTokens: 60, uncachedInputTokens: 20 } }),
+      frame("metadataEvent", { tokenUsage: { cacheWriteInputTokens: 20, outputTokens: 7 } }),
+      frame("meteringEvent", { unit: "credit", usage: 0.5 }),
+      frame("meteringEvent", { unit: "credits", usage: 0.25 }),
     ])),
-    new Response(answer("Next")),
+    partialResponse([
+      answer("partial"),
+      frame("metadataEvent", { tokenUsage: { cacheReadInputTokens: 0, uncachedInputTokens: 300, cacheWriteInputTokens: 0 } }),
+      frame("meteringEvent", { unit: "credit", usage: 0.125 }),
+    ]),
+    new Response(Buffer.concat([answer("zero"), frame("meteringEvent", { unit: "credit", usage: 0 }),
+      frame("metadataEvent", { tokenUsage: { uncachedInputTokens: 500 } })])),
   ]);
-  const stream = p.stream(turnContext, { reasoning: "high" });
-  const result = await stream.result();
-  assert.equal(result.type, "done");
-  assert.deepEqual(lifecycle(stream.events), [
-    "start",
-    ["thinking_start", 0], ["thinking_delta", 0, "First"], ["thinking_end", 0, "First"],
-    ["text_start", 1], ["text_delta", 1, "Hel"], ["text_end", 1, "Hel"],
-    ["thinking_start", 2], ["thinking_delta", 2, "Second"], ["thinking_end", 2, "Second"],
-    ["text_start", 3], ["text_delta", 3, "lo"], ["text_end", 3, "lo"],
-    "done",
-  ]);
-  assert.deepEqual(result.message.content, [
-    { type: "thinking", thinking: "First" },
-    { type: "text", text: "Hel" },
-    { type: "thinking", thinking: "Second", thinkingSignature: "sig-new" },
-    { type: "text", text: "lo" },
-  ]);
-  // Continuation replays committed text only; the abandoned signature is gone.
-  assert.deepEqual(p.requests[1].conversationState.history.at(-1), { assistantResponseMessage: { content: "Hel" } });
-  const next = await p.stream({ messages: [
-    ...turnContext.messages, result.message, { role: "user", content: "Next" },
-  ] }, { reasoning: "high" }).result();
-  assert.equal(next.type, "done");
-  assert.deepEqual(p.requests[2].conversationState.history[1], { assistantResponseMessage: {
-    content: "Hello",
-    reasoningContent: { reasoningText: { text: "Second", signature: "sig-new" } },
-  } });
+  const first = await p.stream(turnContext).result();
+  const second = await p.stream(turnContext).result();
+  const third = await p.stream(turnContext).result();
+  const entries = JSON.parse(JSON.stringify([
+    { type: "message", message: first.message }, { type: "compaction" },
+    { type: "model_usage", api: second.error.api, model: second.error.model,
+      purpose: "composer-prediction", activeLeafId: "other", usage: second.error.usage },
+    { type: "message", message: third.message },
+  ]));
+  const report = await p.cost(entries);
+  assert.equal(report.excludeFromContext, true);
+  assert.ok(report.content.includes("Requests: 4 · retries: 1 · reported credits: 0.875 (1 unreported) · cache 15.0%"));
+  assert.match(report.content, /done 200 · 0.75 credits · cache 60.0% · retry 1/);
+  assert.match(report.content, /error 503 · — credits · cache — · retry 0/);
+  assert.match(report.content, /Background requests: 1/);
+  assert.match(report.content, /composer-prediction · error 200 · 0.125 credits · cache 0.0%/);
+  assert.match(report.content, /omp config set composer.predictions false/);
+  assert.match(report.content, /done 200 · 0 credits · cache —/);
+  assert.doesNotMatch(JSON.stringify(first.message.usage.kiroRequests), /private answer|arn:|authorization|catalog-access-secret/i);
+  assert.doesNotMatch(report.content, /private answer|arn:|token|authorization/i);
+  const latest = await p.cost(entries, "1");
+  assert.match(latest.content, /Requests: 4/);
+  assert.doesNotMatch(latest.content, /error 503|0.75 credits/);
+  assert.match((await p.cost([], "0")).content, /Usage: \/kiro-cost/);
+  assert.match((await p.cost([], "101")).content, /Usage: \/kiro-cost/);
+  assert.match((await p.cost([])).content, /No Kiro HTTP requests/);
+  assert.equal(p.requests.length, 4);
 });
 
 test("a truncated parallel tool batch never reaches the OMP dispatcher", async (t) => {
@@ -1030,13 +1077,12 @@ test("a terminal metered disconnect does not hand OMP a replayable network error
   assert.equal(p.requests.length, 1);
 });
 
-test("overflow of a metered continuation is terminal to OMP and preserves the committed text", async (t) => {
+test("metered partial text is terminal to OMP and preserves the committed text and credits", async (t) => {
   const p = await reasoningProvider(t, [
     partialResponse([
       answer("committed text"),
       frame("meteringEvent", { usage: 0.5, unit: "credits" }),
     ]),
-    Response.json({ reason: "MODEL_CONTEXT_WINDOW_EXCEEDED" }, { status: 413 }),
   ]);
   const result = await p.stream(turnContext).result();
   assert.equal(result.type, "error");
@@ -1044,16 +1090,14 @@ test("overflow of a metered continuation is terminal to OMP and preserves the co
   assert.equal(result.error.errorStatus, undefined);
   assert.equal(result.error.errorMessage, "Kiro did not finish the billed response. It was not replayed.");
   assert.deepEqual(result.error.content, [{ type: "text", text: "committed text" }]);
-  assert.equal(p.requests.length, 2);
-  assert.ok(p.requests[1].conversationState.history.some(
-    (message) => message.assistantResponseMessage?.content === "committed text",
-  ));
+  assert.deepEqual(result.error.usage.credits, { cost: 0.5 });
+  assert.equal(p.requests.length, 1);
 });
 
-test("metered continuation failure keeps credits without handing OMP usage-backed overflow evidence", async (t) => {
+test("metered failure keeps credits without handing OMP usage-backed overflow evidence", async (t) => {
   const p = await reasoningProvider(t, [
-    partialResponse([answer("committed text"), frame("meteringEvent", { usage: 0.5, unit: "credits" })]),
     new Response(Buffer.concat([
+      answer("committed text"), frame("meteringEvent", { usage: 0.5, unit: "credits" }),
       frame("metadataEvent", { tokenUsage: { uncachedInputTokens: 2000, cacheReadInputTokens: 15, outputTokens: 5 } }),
       frame("meteringEvent", { usage: 0.25, unit: "credits" }),
       frame("invalidStateEvent", { reason: "CONTENT_LENGTH_EXCEEDS_THRESHOLD" }),
@@ -1066,7 +1110,7 @@ test("metered continuation failure keeps credits without handing OMP usage-backe
   assert.equal(result.error.usage.input + result.error.usage.cacheRead + result.error.usage.cacheWrite, 0);
   assert.equal(result.error.usage.output, 5);
   assert.deepEqual(result.error.usage.credits, { cost: 0.75 });
-  assert.equal(p.requests.length, 2);
+  assert.equal(p.requests.length, 1);
 });
 
 test("an image HTTP 413 reaches OMP as a payload rejection without fuzzy overflow text", async (t) => {

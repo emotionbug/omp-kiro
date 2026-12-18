@@ -172,13 +172,8 @@ function bounded(value, fallback, min, max) {
 }
 
 export function retryPolicy(options = {}, env = process.env) {
-  const attempts = options.maxAttempts !== undefined ? options.maxAttempts : env.OMP_KIRO_HTTP_MAX_ATTEMPTS;
-  // null is the public unbounded-until-abort policy, not a very large budget.
-  const maxAttempts = attempts == null || attempts === "" || attempts === "unlimited"
-    ? null
-    : bounded(attempts, null, 1, 5);
   return {
-    maxAttempts,
+    maxAttempts: bounded(options.maxAttempts ?? env.OMP_KIRO_HTTP_MAX_ATTEMPTS, 2, 1, 5),
     baseDelayMs: bounded(options.baseDelayMs ?? env.OMP_KIRO_HTTP_RETRY_BASE_MS, 30_000, 0, 30_000),
     maxDelayMs: bounded(options.maxDelayMs ?? env.OMP_KIRO_HTTP_RETRY_MAX_MS, 30_000, 0, 30_000),
   };
@@ -228,7 +223,7 @@ export async function retryOperation(operation, {
       return await operation();
     } catch (error) {
       signal?.throwIfAborted();
-      if ((policy.maxAttempts !== null && attempt >= policy.maxAttempts) || !shouldRetry(error)) throw error;
+      if (attempt >= policy.maxAttempts || !shouldRetry(error)) throw error;
       const after = error.retryAfterMs ?? retryAfterMs(error.response?.headers);
       if (after !== undefined && (!Number.isFinite(after) || after < 0)) throw error;
       // Retry-After is a lower bound, even beyond the configured backoff cap.

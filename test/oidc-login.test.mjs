@@ -399,7 +399,7 @@ test("known OIDC failures take precedence over their stages and do not expose up
 });
 
 test("persistent pre-connect failure is reported before the interactive sign-in lifetime expires", async t => {
-  for (const [key, value] of Object.entries({ OMP_KIRO_HTTP_MAX_ATTEMPTS: "unlimited", OMP_KIRO_HTTP_RETRY_BASE_MS: "0" })) {
+  for (const [key, value] of Object.entries({ OMP_KIRO_HTTP_MAX_ATTEMPTS: "2", OMP_KIRO_HTTP_RETRY_BASE_MS: "0" })) {
     const previous = process.env[key];
     process.env[key] = value;
     t.after(() => {
@@ -586,7 +586,7 @@ test("OIDC refresh recovers a multi-attempt pre-connect outage with the same sin
   const requests = [];
   const refreshed = await refreshOidc({
     credential: existing, now: () => INITIAL,
-    retry: { maxAttempts: null, baseDelayMs: 0, maxDelayMs: 0 },
+    retry: { maxAttempts: 5, baseDelayMs: 0, maxDelayMs: 0 },
     fetchImpl: async (url, init) => {
       requests.push({ url, body: init.body });
       if (requests.length <= 4) throw Object.assign(new TypeError("fetch failed"), {
@@ -604,7 +604,7 @@ test("OIDC token response-body loss is not treated as a new pre-connect attempt"
   let calls = 0;
   await assert.rejects(refreshOidc({
     credential: existing, now: () => INITIAL,
-    retry: { maxAttempts: null, baseDelayMs: 0, maxDelayMs: 0 },
+    retry: { maxAttempts: 5, baseDelayMs: 0, maxDelayMs: 0 },
     fetchImpl: async () => {
       calls++;
       return new Response(new ReadableStream({ start(controller) {

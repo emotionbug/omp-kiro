@@ -16,8 +16,8 @@ import {
 const fast = { maxAttempts: 3, baseDelayMs: 0, maxDelayMs: 0 };
 
 test("retry policy accepts explicit configuration and rejects out-of-range inputs", () => {
-  assert.equal(retryPolicy({ maxAttempts: null }, { OMP_KIRO_HTTP_MAX_ATTEMPTS: "1" }).maxAttempts, null);
-  assert.equal(retryPolicy({}, { OMP_KIRO_HTTP_MAX_ATTEMPTS: "unlimited" }).maxAttempts, null);
+  assert.equal(retryPolicy({ maxAttempts: null }, { OMP_KIRO_HTTP_MAX_ATTEMPTS: "1" }).maxAttempts, 1);
+  assert.throws(() => retryPolicy({}, { OMP_KIRO_HTTP_MAX_ATTEMPTS: "unlimited" }), RangeError);
   assert.deepEqual(retryPolicy({}, {
     OMP_KIRO_HTTP_MAX_ATTEMPTS: "2", OMP_KIRO_HTTP_RETRY_BASE_MS: "20", OMP_KIRO_HTTP_RETRY_MAX_MS: "40",
   }), { maxAttempts: 2, baseDelayMs: 20, maxDelayMs: 40 });
@@ -84,26 +84,23 @@ test("status-only OAuth retry never replays an ambiguous network failure", async
   assert.equal(calls, 1);
 });
 
-test("default offline recovery retries past three attempts at a fixed 30-second cadence", async (t) => {
+test("persistent outages exhaust the default retry after one backoff", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   let calls = 0;
   const notices = [];
   const pending = retryOperation(async () => {
     calls++;
-    if (calls <= 5) throw Object.assign(new Error("offline"), { code: "ENOTFOUND" });
-    return "recovered";
+    throw Object.assign(new Error("offline"), { code: "ENOTFOUND" });
   }, { onRetry: (info) => notices.push(info) });
-  for (let attempt = 1; attempt <= 5; attempt++) {
-    await new Promise(setImmediate);
-    assert.equal(calls, attempt);
-    t.mock.timers.tick(29_999);
-    await new Promise(setImmediate);
-    assert.equal(calls, attempt);
-    t.mock.timers.tick(1);
-  }
-  assert.equal(await pending, "recovered");
-  assert.deepEqual(notices.map(({ maxAttempts, delayMs }) => [maxAttempts, delayMs]),
-    Array.from({ length: 5 }, () => [null, 30_000]));
+  const rejected = assert.rejects(pending, { code: "ENOTFOUND" });
+  await new Promise(setImmediate);
+  t.mock.timers.tick(29_999);
+  await new Promise(setImmediate);
+  assert.equal(calls, 1);
+  t.mock.timers.tick(1);
+  await rejected;
+  assert.equal(calls, 2);
+  assert.deepEqual(notices, [{ attempt: 2, maxAttempts: 2, delayMs: 30_000 }]);
 });
 
 test("cancellation interrupts the default 30-second sleep without another attempt", async (t) => {

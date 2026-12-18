@@ -40,6 +40,10 @@ function profileModel(model, provider, previous) {
   const row = previous ?? { id: `${model.provider ?? provider}/${model.id}`, label: model.name };
   if (provider !== "kiro-http") return row;
   const { thinkingOptions: _options, defaultThinkingOptionId: _default, ...fields } = row;
+  // Refresh our own rate suffix without replacing a user-defined label.
+  const baseLabel = (label) => label.replace(/ · [\d.]+× credit rate$/, "");
+  if (previous && typeof previous.label === "string" && baseLabel(previous.label) === baseLabel(model.name))
+    fields.label = model.name;
   const thinking = model.thinking ?? kiroThinkingConfig(model.additionalModelRequestFieldsSchema);
   if (!thinking) return fields;
   const levels = ["auto", ...(thinking.requiresEffort ? [] : ["off"]), ...thinking.efforts];

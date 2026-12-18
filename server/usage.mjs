@@ -277,7 +277,7 @@ export async function fetchKiroUsage({
     let endpoint;
     try { endpoint = kiroEndpoint(auth, "management"); } catch { fail("UNSUPPORTED_REGION"); }
     let attempt = 0;
-    const maxAttempts = retryPolicy(retry).maxAttempts ?? 0;
+    const { maxAttempts } = retryPolicy(retry);
     const payload = await abortable(
       () =>
         fetchWithRetry(fetchImpl, endpoint, {
