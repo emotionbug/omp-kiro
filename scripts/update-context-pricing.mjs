@@ -6,7 +6,8 @@ const snapshot = new URL("../server/context-pricing.json", import.meta.url);
 
 function modelId(label) {
   const id = label.trim().toLowerCase().replace(/\s+/g, "-");
-  if (!/^[a-z][a-z0-9]*(?:-[a-z0-9]+|\.\d+)*$/.test(id)) throw new Error("Unrecognized model name");
+  if (!/^[a-z][a-z0-9]*(?:-[a-z0-9]+|\.\d+)*$/.test(id))
+    throw new Error(`Unrecognized model name: ${JSON.stringify(label)}`);
   return id;
 }
 
@@ -30,7 +31,8 @@ function starredModels(table) {
   for (const line of table.split("\n").slice(2)) {
     const [, name, context, cost] = line.split("|").map((cell) => cell.trim());
     if (!cost?.endsWith("*")) continue;
-    const id = modelId(name.replace(/<sup>[^<]*<\/sup>$/, "").replaceAll("**", ""));
+    // Kiro renders availability notes as either superscripts or inline marks.
+    const id = modelId(name.replaceAll("**", "").replace(/<sup>[^<]*<\/sup>$|[†‡§]+$/, ""));
     if (models.has(id)) throw new Error(`Duplicate model: ${id}`);
     models.set(id, { context: tokens(context), base: rate(cost.replace(/\\?\*$/, "")) });
   }

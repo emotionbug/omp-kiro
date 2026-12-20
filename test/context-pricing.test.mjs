@@ -38,9 +38,21 @@ test("pricing covers starred models only, including grouped rates, shortened nam
   });
 });
 
+test("inline availability notes and escaped cost stars preserve model IDs and prices", () => {
+  const previous = parseContextPricing(document);
+  const inline = document
+    .replace("**GPT-5.6 Sol**", "**GPT-5.6 Sol**†")
+    .replace("**Claude Haiku 5.5**", "**Claude Haiku 5.5**‡")
+    .replace("<sup>‡</sup>", "§")
+    .replaceAll("x*", "x\\*");
+  assert.deepEqual(parseContextPricing(inline, previous), previous);
+});
+
 test("ambiguous, partial or inconsistent documents cannot replace reviewed prices", () => {
   for (const [old, replacement, error] of [
     ["Two-tier context pricing", "Pricing", /pricing footnote/],
+    ["**GPT-5.6 Sol**", "**GPT-5.6‡ Sol**", /Unrecognized model name: "GPT-5.6‡ Sol"/],
+    ["<sup>‡</sup>", "?", /Unrecognized model name: "Example 7.3 Lite\?"/],
     ["1.3x |", "1.3x* |", /Incomplete/],
     ["4.4x*", "4.4x", /Missing or duplicate/],
     ["Terra 4.4x", "Sol 8.8x", /Missing or duplicate/],
