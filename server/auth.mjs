@@ -286,7 +286,7 @@ function replaceLogin(db, account, value, expectedRaw, profileCatalog) {
 
 export async function saveKiroAuth(
   credential,
-  { authFile = authFilePath(), account = DEFAULT_ACCOUNT, expectedRaw, signal, replacesLogin = false, profiles } = {},
+  { authFile = authFilePath(), account = DEFAULT_ACCOUNT, expectedRaw, signal, replacesLogin = false, profiles, profilesComplete = true } = {},
 ) {
   signal?.throwIfAborted();
   validateKiroAccount(account);
@@ -294,7 +294,8 @@ export async function saveKiroAuth(
   const value = JSON.stringify(credential);
   const db = accountStore(authFile, true);
   try {
-    if (replacesLogin) replaceLogin(db, account, value, expectedRaw, profiles === undefined ? undefined : profileCatalogValue(profiles));
+    if (replacesLogin) replaceLogin(db, account, value, expectedRaw,
+      profiles === undefined ? undefined : profileCatalogValue(profiles, profilesComplete));
     else writeActive(db, account, value, expectedRaw);
     return credential;
   } finally {
@@ -396,7 +397,7 @@ export async function getKiroAuthStatus({
   return credentialStatus(credential, authFile, now);
 }
 
-/** Read every login and its complete profile list in one SQLite snapshot. */
+/** Read every login and its verified profile routes in one SQLite snapshot. */
 export async function listKiroAccounts({
   authFile = authFilePath(), now = Date.now, env = process.env, useEnv = authFile === authFilePath(), signal,
 } = {}) {
@@ -459,36 +460,44 @@ function parseProfileCatalog(raw) {
     return null;
   }
   if (
-    value?.version !== 1 || typeof value.fetchedAt !== "string" || !Array.isArray(value.profiles) ||
+    (value?.version !== 1 && value?.version !== 2) || typeof value.fetchedAt !== "string" || !Array.isArray(value.profiles) ||
     !value.profiles.every((profile) =>
       typeof profile?.name === "string" && parseKiroProfileArn(profile.arn))
   )
     return null;
   return {
     fetchedAt: value.fetchedAt,
+    complete: value.version === 1,
     profiles: value.profiles.map((profile) => profileRecord(profile.arn, profile.name)),
   };
 }
 
-function profileCatalogValue(profiles) {
+function profileCatalogValue(profiles, complete) {
+  // Keep full catalogs readable by existing clients. A regional snapshot must
+  // be a cache miss to those clients, not proof that every region was listed.
   return JSON.stringify({
-    version: 1,
+    version: complete ? 1 : 2,
     fetchedAt: new Date().toISOString(),
     profiles: profiles.map(({ arn, name }) => ({ arn, name })),
   });
 }
 
 /** Save a listed catalog only while the login that listed it is still the store's active login. */
-export async function saveProfileCatalog(profiles, { authFile = authFilePath(), account = DEFAULT_ACCOUNT, credential, signal } = {}) {
+export async function saveProfileCatalog(profiles, { authFile = authFilePath(), account = DEFAULT_ACCOUNT, credential, signal, complete = true } = {}) {
   signal?.throwIfAborted();
   validateKiroAccount(account);
-  const value = profileCatalogValue(profiles);
+  const value = profileCatalogValue(profiles, complete);
+  // A partial result may repair a missing or partial catalog, but must not
+  // downgrade a complete one, even if a concurrent refresh just published it.
+  const previous = complete ? null : readRow(PROFILES, { authFile, account, signal });
+  if (previous && parseProfileCatalog(previous)?.complete) return false;
   const db = accountStore(authFile, true);
   try {
     const result = db.prepare(`INSERT INTO credentials (account, id, value)
       SELECT ?, ?, ? WHERE EXISTS (SELECT 1 FROM credentials WHERE account = ? AND id = ? AND value = ?)
-      ON CONFLICT(account, id) DO UPDATE SET value = excluded.value`
-    ).run(account, PROFILES, value, account, ACTIVE, JSON.stringify(credential));
+      ON CONFLICT(account, id) DO UPDATE SET value = excluded.value
+      WHERE ? OR credentials.value = ?
+    `).run(account, PROFILES, value, account, ACTIVE, JSON.stringify(credential), complete ? 1 : 0, previous);
     return Number(result.changes) === 1;
   } finally {
     db.close();
@@ -500,19 +509,20 @@ function profileRecord(arn, name, { region, accountId } = parseKiroProfileArn(ar
 }
 
 export async function queryKiroProfiles(credential, {
-  signal, fetchImpl = defaultFetch, retry,
+  signal, fetchImpl = defaultFetch, retry, lookupDeadline, onRegionFailure,
 } = {}) {
   signal?.throwIfAborted();
   if (credential.disabled) throw disabledCredential();
   if (credential.kind === "api-key")
     throw new KiroAuthError("Kiro API keys do not use profiles.");
   validateRoute(credential);
-  const catalogs = await Promise.allSettled(kiroProfileRegions(credential).map(async (region) => {
+  const regions = kiroProfileRegions(credential);
+  const catalogs = await Promise.allSettled(regions.map(async (region) => {
     const profiles = [];
     const seenTokens = new Set();
     let nextToken;
     do {
-      const timeout = AbortSignal.timeout(MANAGEMENT_TIMEOUT_MS);
+      const timeout = lookupDeadline ?? AbortSignal.timeout(MANAGEMENT_TIMEOUT_MS);
       const data = await fetchWithRetry(fetchImpl, `https://management.${region}.kiro.dev/`, {
         method: "POST",
         redirect: "error",
@@ -524,13 +534,13 @@ export async function queryKiroProfiles(credential, {
         async consume(response) {
           if (!response.ok) {
             await response.body?.cancel();
-            throw new KiroAuthError(`Kiro profile lookup failed (HTTP ${response.status}).`);
+            throw Object.assign(new KiroAuthError(`Kiro profile lookup failed (HTTP ${response.status}).`), { status: response.status });
           }
           return response.json();
         },
       });
       if (!Array.isArray(data?.profiles))
-        throw new KiroAuthError("Kiro returned an invalid profile catalog.");
+        throw new KiroAuthError("Kiro returned an invalid profile catalog.", "invalid_catalog");
       for (const profile of data.profiles) {
         const parsed = profileArnFor(credential, profile?.arn, false);
         profiles.push(profileRecord(profile.arn,
@@ -539,7 +549,7 @@ export async function queryKiroProfiles(credential, {
       nextToken = data.nextToken;
       if (nextToken) {
         if (typeof nextToken !== "string" || seenTokens.has(nextToken))
-          throw new KiroAuthError("Kiro returned an invalid profile pagination token.");
+          throw new KiroAuthError("Kiro returned an invalid profile pagination token.", "invalid_pagination");
         seenTokens.add(nextToken);
       }
     } while (nextToken);
@@ -547,13 +557,19 @@ export async function queryKiroProfiles(credential, {
   }));
   signal?.throwIfAborted();
   const profiles = new Map();
-  for (const catalog of catalogs) {
-    if (catalog.status !== "fulfilled") continue;
+  const failure = catalogs.find(({ status }) => status === "rejected");
+  for (const [index, catalog] of catalogs.entries()) {
+    if (catalog.status === "rejected") {
+      onRegionFailure?.(regions[index], catalog.reason);
+      continue;
+    }
     for (const profile of catalog.value) {
+      // During an outage, an assignment must come from its own region and
+      // that region must have returned every page.
+      if (failure && profile.region !== regions[index]) continue;
       if (!profiles.has(profile.arn)) profiles.set(profile.arn, profile);
     }
   }
-  const failure = catalogs.find(({ status }) => status === "rejected");
   if (failure && catalogs.every(({ status }) => status === "rejected")) throw failure.reason;
   return { profiles: [...profiles.values()], complete: !failure };
 }

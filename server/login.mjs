@@ -116,23 +116,19 @@ export async function loginKiroAccount({
   }
   const complete = listed?.complete === true;
   const profiles = listed?.profiles ?? [];
-  let profileCount = 0;
+  const regions = kiroProfileRegions(credential);
+  const routableProfiles = profiles.filter(({ region }) => regions.includes(region));
   delete credential.profile_arn;
-  if (complete) {
-    const regions = kiroProfileRegions(credential);
-    const routableProfiles = profiles.filter(({ region }) => regions.includes(region));
-    profileCount = routableProfiles.length;
-    if (routableProfiles.length > 1 && selectProfile) {
-      const selectedArn = await abortableRequest(() => selectProfile({ profiles: routableProfiles }, signal), signal);
-      if (selectedArn === undefined) throw cancelled();
-      if (selectedArn !== null && !routableProfiles.some(({ arn }) => arn === selectedArn))
-        throw new KiroLoginError("The selected Kiro profile is not assigned to this account.");
-      if (selectedArn) credential.profile_arn = selectedArn;
-    }
+  if (complete && routableProfiles.length > 1 && selectProfile) {
+    const selectedArn = await abortableRequest(() => selectProfile({ profiles: routableProfiles }, signal), signal);
+    if (selectedArn === undefined) throw cancelled();
+    if (selectedArn !== null && !routableProfiles.some(({ arn }) => arn === selectedArn))
+      throw new KiroLoginError("The selected Kiro profile is not assigned to this account.");
+    if (selectedArn) credential.profile_arn = selectedArn;
   }
   await saveKiroAuth(credential, {
     authFile, account, expectedRaw, signal, replacesLogin: true,
-    ...(complete ? { profiles } : {}),
+    profiles: listed?.profiles, profilesComplete: complete,
   });
   let usageCacheIncomplete = false;
   try {
@@ -142,7 +138,7 @@ export async function loginKiroAccount({
   }
   return {
     account,
-    profileCount,
+    profileCount: routableProfiles.length,
     profileLookupIncomplete: !complete,
     envOverride: account === DEFAULT_ACCOUNT && Boolean(process.env.KIRO_API_KEY),
     usageCacheIncomplete,
@@ -229,7 +225,7 @@ export async function runKiroLoginCommand(args, ctx, { authFile = authFilePath()
     endPolling();
     await onLogin?.(saved.account, ctx.modelRegistry, signal);
     const warnings = [
-      saved.profileLookupIncomplete && "Profile lookup was incomplete; run /kiro-profiles or the CLI for account recovery.",
+      saved.profileLookupIncomplete && "Some regions could not be listed. Run /kiro-models to retry without signing in again.",
       saved.envOverride && "KIRO_API_KEY still takes precedence for the default account.",
       saved.usageCacheIncomplete && "Cached usage could not be cleared.",
       !saved.profileLookupIncomplete && !saved.profileCount && "No Kiro profile was available for this login.",

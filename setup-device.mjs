@@ -104,24 +104,26 @@ export async function setupDevice({ input, output, signal, authFile = authFilePa
         return true;
       },
       selectProfile: async ({ profiles }) => {
-        // The host caps select controls at 32 options. Do not silently drop any
-        // assigned profile or pick the first when there are multiple pages.
+        // Reserve three of the host's 32 options for navigation and no default.
+        const pageSize = 29;
         let offset = 0;
         for (;;) {
-          const page = profiles.slice(offset, offset + 30).map(({ arn, name }) => ({
+          const page = profiles.slice(offset, offset + pageSize).map(({ arn, name }) => ({
             value: arn,
             label: String(name || arn).replace(/[\p{Cc}]/gu, " ").slice(0, 160),
           }));
+          page.unshift({ value: "none", label: "No default (use all assigned profiles)" });
           if (offset > 0) page.push({ value: "previous", label: "Previous profiles" });
-          if (offset + 30 < profiles.length) page.push({ value: "next", label: "More profiles" });
-          const choice = await ask("select", "Choose a Kiro service profile", page);
-          if (choice === "previous") offset -= 30;
-          else if (choice === "next") offset += 30;
+          if (offset + pageSize < profiles.length) page.push({ value: "next", label: "More profiles" });
+          const choice = await ask("select", "Choose a default Kiro service profile (optional)", page);
+          if (choice === "none") return null;
+          if (choice === "previous") offset -= pageSize;
+          else if (choice === "next") offset += pageSize;
           else return choice;
         }
       },
     });
-    if (result.profileLookupIncomplete) {
+    if (result.profileLookupIncomplete && !result.profileCount) {
       finish("done", "Sign-in saved. Profile lookup was incomplete; retry Refresh models when your network is available.", "refresh_failed", true);
       return;
     }
@@ -132,7 +134,7 @@ export async function setupDevice({ input, output, signal, authFile = authFilePa
     let hasModels;
     try {
       signal.throwIfAborted();
-      const { providers } = await refresh({ authFile, account, signal });
+      const { providers } = await refresh({ authFile, account, signal, profilesJustListed: true });
       signal.throwIfAborted();
       hasModels = providers.some(({ models }) => models.length > 0);
     } catch {
@@ -143,7 +145,9 @@ export async function setupDevice({ input, output, signal, authFile = authFilePa
       finish("done", "Sign-in saved. The available Kiro profiles returned no models. Check your Kiro access, then Refresh models.", "no_models");
       return;
     }
-    finish("done", "Kiro sign-in saved and account models refreshed.");
+    finish("done", result.profileLookupIncomplete
+      ? "Kiro sign-in saved and account models refreshed for available regions. Use Refresh models to retry missing regions."
+      : "Kiro sign-in saved and account models refreshed.");
   } catch (error) {
     if (!connected.aborted) {
       const { label, reason } = kiroLoginFailure(error);

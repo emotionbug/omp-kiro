@@ -10,16 +10,16 @@ import {
 import { fetchKiroUsage, KiroUsageError } from "./usage.mjs";
 import { kiroProfileRegions } from "./wire.mjs";
 
-/** Only a complete listing can replace the store's saved profile catalog. */
+/** Model discovery can seed regional routes. Inspection and selection cannot. */
 async function catalog(options) {
   // A key has no profiles regardless of whether its API region has been
   // resolved yet. Do not probe its region for a profile-only command.
   if ((await readKiroAuth(options)).kind === "api-key") return { profiles: [], apiKey: true };
-  const credential = await loadKiroAuth(options);
+  const credential = await loadKiroAuth(options.lookupDeadline ? { ...options, signal: options.lookupDeadline } : options);
   if (credential.kind === "api-key") return { profiles: [], apiKey: true };
   const { profiles, complete } = await queryKiroProfiles(credential, options);
-  if (complete)
-    await saveProfileCatalog(profiles, { authFile: options.authFile, account: options.account, credential, signal: options.signal });
+  if (complete || options.forModels)
+    await saveProfileCatalog(profiles, { authFile: options.authFile, account: options.account, credential, signal: options.signal, complete });
   return { credential, profiles, complete };
 }
 

@@ -154,6 +154,36 @@ test("partial profile discovery never auto-selects or replaces the last complete
   assert.deepEqual(await f.read(), unresolved);
 });
 
+test("a regional deadline preserves completed routes but caller cancellation never commits them", async (t) => {
+  const f = await fixture(t, credential);
+  const deadline = new AbortController();
+  const caller = new AbortController();
+  let stopped;
+  const options = {
+    ...f.options, signal: caller.signal, forModels: true, lookupDeadline: deadline.signal,
+    fetchImpl: async (url, { signal }) => {
+      if (url.includes("us-east-1")) return Response.json({ profiles: [profiles[0]] });
+      return new Promise((_, reject) => {
+        signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+        setImmediate(() => stopped.abort());
+      });
+    },
+  };
+  stopped = caller;
+  await assert.rejects(listKiroProfiles(options), { name: "AbortError" });
+  assert.equal(await readProfileCatalog(f.options), null);
+  stopped = deadline;
+  const result = await listKiroProfiles({ ...options, signal: undefined });
+  assert.equal(result.complete, false);
+  const partial = await readProfileCatalog(f.options);
+  assert.deepEqual(partial.profiles.map(({ arn }) => arn), [A]);
+  assert.equal(partial.complete, false);
+  await listKiroProfiles({ ...f.options, fetchImpl: async () => Response.json({ profiles }) });
+  const full = await readProfileCatalog(f.options);
+  assert.equal(await saveProfileCatalog(partial.profiles, { ...f.options, credential, complete: false }), false);
+  assert.deepEqual(await readProfileCatalog(f.options), full);
+});
+
 test("OIDC issuer region does not replace the selected profile service region", async (t) => {
   const f = await fixture(t, {
     ...credential, kind: "oidc", provider: "identity-center", region: "ap-southeast-2",

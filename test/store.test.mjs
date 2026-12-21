@@ -163,7 +163,7 @@ test("a failed account insert rolls back that login only and never deletes its s
   assert.deepEqual(await readdir(named), ["broken.sqlite3"]);
 });
 
-test("failed online profile recovery cannot hide healthy accounts, use a stale ARN or invent a default", async (t) => {
+test("online recovery publishes fully listed regions without stale ARNs or a default", async (t) => {
   const { named, authFile } = await fixture(t);
   for (const name of ["partial", "healthy", "offline", "unavailable"])
     oldFile(join(named, `${name}.sqlite3`), { active: login(name) });
@@ -181,11 +181,69 @@ test("failed online profile recovery cannot hide healthy accounts, use a stale A
     return Response.json({ models: [{ modelId: "auto", modelName: "Auto" }] });
   });
   const result = await refreshManagedKiroCatalog({ authFile });
-  assert.deepEqual(result.providers.map(({ provider }) => provider), ["kiro-http", "kiro-healthy-team"]);
-  assert.deepEqual(calls.sort(), [["healthy", arn], ["unavailable", arn]]);
-  assert.equal(await readProfileCatalog({ authFile, account: "partial" }), null);
+  assert.deepEqual(result.providers.map(({ provider }) => provider), ["kiro-http", "kiro-healthy-team", "kiro-partial-team"]);
+  assert.deepEqual(calls.sort(), [["healthy", arn], ["partial", arn], ["unavailable", arn]]);
+  const partial = { authFile, account: "partial" };
+  const catalog = await readProfileCatalog(partial);
+  assert.equal(catalog.complete, false);
+  assert.deepEqual(catalog.profiles.map((p) => p.arn), [arn]);
+  assert.equal((await readKiroAuth(partial)).profile_arn, undefined);
+  assert.equal(await readProfileCatalog({ authFile, account: "offline" }), null);
+  await assert.rejects(refreshManagedKiroCatalog({ ...partial, profile: "Team" }), /exact assigned ARN/);
+  const scoped = await refreshManagedKiroCatalog({ ...partial, profile: arn });
+  assert.deepEqual(scoped.providers.map(({ provider }) => provider), ["kiro-partial-team"]);
   assert.equal((await readKiroAuth({ authFile, account: "healthy" })).profile_arn, undefined);
   assert.deepEqual((await listKiroAccounts({ authFile })).map(({ name }) => name), ["healthy", "offline", "partial", "unavailable"]);
+});
+
+test("a failed region cannot supply routes through a different region or leak diagnostics", async (t) => {
+  const { authFile } = await fixture(t);
+  await saveKiroAuth(login("east"), { authFile });
+  const warnings = [];
+  t.mock.method(console, "warn", (line) => warnings.push(line));
+  const requests = [];
+  t.mock.method(globalThis, "fetch", async (url, request) => {
+    requests.push(request.headers["x-amz-target"].split(".").at(-1));
+    if (url.includes("us-east-1"))
+      throw new TypeError("PRIVATE_MESSAGE", { cause: { code: "CERT_HAS_EXPIRED" } });
+    return Response.json({ profiles: [{ arn, profileName: "Team" }] });
+  });
+  await assert.rejects(refreshManagedKiroCatalog({ authFile }), /profile lookup did not complete/);
+  assert.deepEqual(requests, ["ListAvailableProfiles", "ListAvailableProfiles"]);
+  assert.deepEqual(warnings, ["Kiro: default profiles in us-east-1: TLS verification failed."]);
+  assert.deepEqual((await readProfileCatalog({ authFile })).profiles, []);
+});
+
+test("a failed page is discarded, a total outage cannot reuse partial results, and the next refresh recovers", async (t) => {
+  const { authFile } = await fixture(t);
+  const eu = "arn:aws:codewhisperer:eu-central-1:123456789012:profile/EU";
+  await saveKiroAuth({ ...login("work"), profile_arn: undefined }, { authFile });
+  let outage = "last-page";
+  const models = [];
+  const warnings = [];
+  t.mock.method(console, "warn", (line) => warnings.push(line));
+  t.mock.method(globalThis, "fetch", async (url, request) => {
+    const body = JSON.parse(request.body);
+    if (body.profileArn) {
+      models.push(body.profileArn);
+      return Response.json({ models: [{ modelId: "auto" }] });
+    }
+    if (outage === "all" || (body.nextToken && outage === "last-page"))
+      return new Response("PRIVATE_DENIAL_DETAIL", { status: 403 });
+    if (url.includes("us-east-1")) return Response.json({ profiles: [{ arn }] });
+    return Response.json(body.nextToken ? { profiles: [] } : { profiles: [{ arn: eu }], nextToken: "next" });
+  });
+  await refreshManagedKiroCatalog({ authFile });
+  assert.deepEqual(models, [arn]);
+  assert.deepEqual(warnings, ["Kiro: default profiles in eu-central-1: HTTP 403."]);
+  outage = "all";
+  await assert.rejects(refreshManagedKiroCatalog({ authFile }), /profile lookup did not complete/);
+  assert.deepEqual(models, [arn]);
+  outage = null;
+  const result = await refreshManagedKiroCatalog({ authFile });
+  assert.deepEqual(result.providers.map(({ provider }) => provider), ["kiro-http", "kiro-default-eu", "kiro-default-team"]);
+  assert.equal((await readProfileCatalog({ authFile })).complete, true);
+  assert.equal((await readKiroAuth({ authFile })).profile_arn, undefined);
 });
 
 test("concurrent refreshes are isolated by account even with the same profile ARN", async (t) => {

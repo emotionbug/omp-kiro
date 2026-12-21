@@ -787,8 +787,8 @@ test("a running picker can resolve a newly cached named route without querying K
   setEnv(t, "OMP_KIRO_MODEL_CATALOG_FILE", undefined);
   setEnv(t, "OMP_KIRO_AUTH_FILE", authFile);
   setEnv(t, "KIRO_API_KEY", undefined);
-  const command = "paseo-catalog-" + "a".repeat(32);
-  setEnv(t, "PASEO_OMP_CATALOG_COMMAND", command);
+  const command = "psess-catalog-" + "a".repeat(32);
+  setEnv(t, "PSESS_OMP_CATALOG_COMMAND", command);
   const fetch = t.mock.method(globalThis, "fetch", () => { throw new Error("unexpected online discovery"); });
   const model = { id: "gpt-shared", name: "Shared model" };
   await saveKiroAuth(defaultLogin, { authFile, replacesLogin: true, profiles: [{ arn: DEFAULT_ARN, name: "Home" }] });
@@ -822,7 +822,7 @@ test("a running picker can resolve a newly cached named route without querying K
     await h.commands.get(command).handler(args, ctx);
     return notifications.pop();
   };
-  const reply = refreshed => "PASEO_COMMAND_RESULT " + JSON.stringify({ requestId: "fixture", result: { refreshed } });
+  const reply = refreshed => "PSESS_COMMAND_RESULT " + JSON.stringify({ requestId: "fixture", result: { refreshed } });
   assert.equal(await refresh("unrelated", model.id), reply(false));
   assert.equal(h.providers.has(pin), false);
   assert.equal(await refresh(pin, model.id), reply(true));

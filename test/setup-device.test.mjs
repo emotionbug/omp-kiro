@@ -6,7 +6,7 @@ import { PassThrough } from 'node:stream';
 import { createInterface } from 'node:readline';
 import { test } from 'node:test';
 import { setupDevice } from '../setup-device.mjs';
-import { readAuthSnapshot } from '../server/auth.mjs';
+import { readAuthSnapshot, readCachedKiroModels, readProfileCatalog } from '../server/auth.mjs';
 import { kiroLoginFailure, loginKiroAccount } from '../server/login.mjs';
 import { OidcLoginError } from '../server/oidc-login.mjs';
 
@@ -182,6 +182,8 @@ test('the login boundary classifies invalid local inputs before consent or netwo
 for (const [status, reason, modelsCalls] of [
   ['no profiles', 'no_profiles', 0],
   ['profile request failed', 'refresh_failed', 0],
+  ['one region unavailable', undefined, 1],
+  ['multiple profiles without a default', undefined, 2],
   ['empty catalog', 'no_models', 1],
   ['model request failed', 'refresh_failed', 1],
   ['available models', undefined, 1],
@@ -208,8 +210,13 @@ for (const [status, reason, modelsCalls] of [
           accessToken: 'fixture-private-access', refreshToken: 'fixture-private-refresh', expiresIn: 3600,
         });
         case 'ListAvailableProfiles':
-          if (hostname === 'management.eu-central-1.kiro.dev')
-            return status === 'profile request failed' ? new Response(null, { status: 403 }) : Response.json({ profiles: [] });
+          if (status === 'profile request failed') return new Response(null, { status: 403 });
+          if (hostname === 'management.eu-central-1.kiro.dev') {
+            if (status === 'one region unavailable') return new Response(null, { status: 403 });
+            return Response.json({ profiles: status === 'multiple profiles without a default' ? [
+              { arn: 'arn:aws:codewhisperer:eu-central-1:123456789012:profile/europe', profileName: 'Europe' },
+            ] : [] });
+          }
           assert.equal(hostname, 'management.us-east-1.kiro.dev');
           return Response.json({ profiles: status === 'no profiles' ? [] : [
             { arn: 'arn:aws:codewhisperer:us-east-1:123456789012:profile/assigned', profileName: 'Assigned' },
@@ -232,12 +239,26 @@ for (const [status, reason, modelsCalls] of [
     assert.deepEqual(Object.keys(verify).sort(), ['code', 'id', 'kind', 'label', 'url']);
     assert.equal(verify.kind, 'verify');
     assert.equal(verify.url, 'https://app.kiro.dev/account/device');
+    if (status === 'multiple profiles without a default') {
+      const choice = await w.read();
+      assert.deepEqual(choice.options.map(o => o.label), ['No default (use all assigned profiles)', 'Assigned', 'Europe']);
+      w.answer(choice, 'none');
+    }
     const result = await w.read();
     await w.running;
     assert.equal(result.kind, 'done');
     assert.equal(result.reason, reason);
     assert.equal(result.refreshNeeded, reason === 'refresh_failed' ? true : undefined);
-    assert.equal(/account models refreshed/.test(result.label), status === 'available models');
+    assert.equal(/account models refreshed/.test(result.label), !reason);
+    if (!reason) {
+      const options = { authFile, account: 'work' };
+      const catalog = await readProfileCatalog(options);
+      assert.equal(catalog.complete, status !== 'one region unavailable');
+      for (const { arn } of catalog.profiles) {
+        const rows = await readCachedKiroModels({ ...options, profileArn: arn });
+        assert.deepEqual(rows.map(row => row.id), ['auto']);
+      }
+    }
     assert.doesNotMatch(JSON.stringify(result), /fixture-private|FIXTURE-CODE|app\.kiro\.dev/);
     assert.deepEqual(calls, ['/oauth/device/authorization', '/oauth/device/poll',
       'ListAvailableProfiles', 'ListAvailableProfiles', ...Array(modelsCalls).fill('ListAvailableModels')]);

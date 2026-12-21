@@ -337,8 +337,8 @@ export async function runAuthCli(argv = process.argv.slice(2)) {
       if (values.profile) await selectKiroProfile(values.profile, options);
       else {
         try {
-          const { complete } = await listKiroProfiles(options);
-          if (!complete) console.log(`Incomplete profile list; retry with omp-kiro auth profiles --account ${account}.`);
+          const { complete } = await listKiroProfiles({ ...options, forModels: true });
+          if (!complete) console.log(`Some regions could not be listed. Retry with omp-kiro models --account ${account}.`);
         } catch (error) {
           signal.throwIfAborted();
           if (error?.code === "credential_changed") throw error;

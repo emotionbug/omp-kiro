@@ -84,7 +84,7 @@ Transient classification includes offline ENOTFOUND/EAI_AGAIN, proven connect fa
 
 An event-stream clean EOF between valid frames is an unresolved transport edge: there is no authenticated terminal marker in this reconstruction. After at least one event and complete buffered tools it may be accepted as completion even if text is truncated; partial frames and stream exceptions are detected separately. Search responses must still form complete JSON. The current account's known exhausted generation quota prevented new live generation probes; it was not spent re-confirming that failure. Latest source changes await isolated CI, not local checks under severe memory pressure.
 
-Offline startup uses `OMP_KIRO_DISCOVERY=manual` and per-route model caches in `accounts.sqlite3`. The former single-account snapshot format is retired. OAuth routes require a complete profile listing; neither a stored selection nor a cached model is proof of an assignment.
+Offline startup uses `OMP_KIRO_DISCOVERY=manual` and per-route model caches in `accounts.sqlite3`. The former single-account snapshot format is retired. During partial discovery, OAuth routes require a complete listing from the profile's own region; neither a stored selection nor a cached model is proof of an assignment.
 
 
 ## Native HTTP effort controls

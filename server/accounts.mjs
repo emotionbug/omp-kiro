@@ -33,7 +33,7 @@ function labelPart(value) {
 
 /**
  * Usable HTTP routes and rejected provider IDs, grouped by account and unique
- * ARN. Only a complete listing establishes which OAuth profiles are assigned.
+ * ARN. OAuth routes require verified assignments, never just a saved selection.
  */
 export function kiroAccountTargets(accounts) {
   const targets = [];

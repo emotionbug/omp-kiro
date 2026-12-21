@@ -235,6 +235,8 @@ function accountsText(accounts) {
     if (status.kind === "api-key") lines.push("Profiles: not used by API keys.");
     else if (!account.catalog)
       lines.push(`Profiles: not listed yet; run omp-kiro auth profiles --account ${account.name}.`);
+    else if (account.catalog.complete === false)
+      lines.push(`Profiles: partial regional list; retry with omp-kiro models --account ${account.name}.`);
     else if (!routes.length && !conflicts.length) lines.push("Profiles: none usable over Kiro HTTP.");
     for (const target of routes)
       lines.push(

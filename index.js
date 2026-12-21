@@ -453,8 +453,8 @@ export default async function kiroExtension(pi) {
     throw new Error("Single-account snapshots are unsupported. Unset OMP_KIRO_MODEL_CATALOG_FILE and use OMP_KIRO_DISCOVERY=manual.");
   if (!manualDiscovery) registerProvider({ fetchDynamicModels: poolModels });
   await syncPinnedProviders(undefined, undefined, !manualDiscovery);
-  const catalogCommand = process.env.PASEO_OMP_CATALOG_COMMAND;
-  if (manualDiscovery && /^paseo-catalog-[a-f0-9]{32}$/.test(catalogCommand)) {
+  const catalogCommand = process.env.PSESS_OMP_CATALOG_COMMAND;
+  if (manualDiscovery && /^psess-catalog-[a-f0-9]{32}$/.test(catalogCommand)) {
     pi.on("session_start", (_event, ctx) => {
       if (ctx.mode !== "rpc" || !ctx.hasUI) return;
       pi.registerCommand(catalogCommand, {
@@ -476,7 +476,7 @@ export default async function kiroExtension(pi) {
               }
             } catch { /* Keep the original model-not-found error. */ }
           }
-          ctx.ui.notify("PASEO_COMMAND_RESULT " + JSON.stringify({ requestId, result: { refreshed } }), "info");
+          ctx.ui.notify("PSESS_COMMAND_RESULT " + JSON.stringify({ requestId, result: { refreshed } }), "info");
         },
       });
     });

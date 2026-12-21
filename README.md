@@ -99,7 +99,7 @@ Only recognized HTTP models are affected, including pinned profiles. This does n
 
 In interactive OMP, run **`/kiro-login`** without arguments, even if no Kiro model is available. Choose a new or existing local account and AWS Builder ID, IAM Identity Center, Google, or GitHub. Identity Center asks for your AWS access portal URL and issuer region. OMP asks for consent before requesting a device code (and before replacing an existing login). The verification link and code stay in native dialogs, not the chat or session history. Open the link yourself, approve that code, and return to OMP; cancel the dialog or use Escape to stop. The flow expires after ten minutes or at the device code's earlier expiry.
 
-The command saves the login and any complete profile list to the same managed store used by the CLI and refreshes OMP's model registrations. It does not start generation or switch your model. Use the standalone CLI below for headless recovery, API keys, CLI credential import, or social callback flows; never enter a key or callback URL in OMP chat or slash-command arguments.
+The command saves the login and verified profile routes to the same managed store used by the CLI and refreshes OMP's model registrations. It does not start generation or switch your model. Use the standalone CLI below for headless recovery, API keys, CLI credential import, or social callback flows; never enter a key or callback URL in OMP chat or slash-command arguments.
 
 The standalone `omp-kiro` command does not invoke `kiro-cli`, read its credentials implicitly, launch an OS browser, or require an OS keychain. The default **device flow** prints an official verification link and user code. Open the link on any browser-capable device and approve it; the command polls until completion, expiry, denial, or Ctrl+C.
 
@@ -147,7 +147,9 @@ API-key login reads one `ksk_…` key from stdin, either a hidden terminal promp
 
 ### IAM profile resolution
 
-OAuth model routes come only from a complete `ListAvailableProfiles` result. A saved ARN is not a list of assignments. Even a single profile gets its own provider without being selected automatically. The OIDC issuer region stays unchanged and is distinct from the Kiro region encoded in the selected profile ARN. OAuth accounts list commercial profiles in `us-east-1` and `eu-central-1`; Identity Center logins with a `us-gov-` OIDC issuer instead use `us-gov-west-1` and `us-gov-east-1` profiles with `arn:aws-us-gov:` ARNs. Social and Builder ID logins stay commercial.
+OAuth models do not require a default profile. If one region fails, discovery uses only assignments returned by their own region after **every page** of `ListAvailableProfiles` succeeded. A saved ARN is not a list of assignments. Even a single profile gets its own provider without being selected automatically. The OIDC issuer region stays unchanged and is distinct from the Kiro region encoded in the selected profile ARN. OAuth accounts list commercial profiles in `us-east-1` and `eu-central-1`; Identity Center logins with a `us-gov-` OIDC issuer instead use `us-gov-west-1` and `us-gov-east-1` profiles with `arn:aws-us-gov:` ARNs. Social and Builder ID logins stay commercial.
+
+An incomplete list is retried at the next online discovery, never used to change a default or replace a complete list. `omp-kiro models --omp-json` writes account, region and failure category to stderr, leaving stdout for model JSON. If all profile lookups fail, check the network, trusted CA and login rather than deleting the account database.
 
 Multiple profiles are never resolved by arbitrarily picking the first. Inspect and compare them inside OMP (HTTP transport only):
 
@@ -185,7 +187,7 @@ All accounts use **`$XDG_CONFIG_HOME/omp-kiro/accounts.sqlite3`** (otherwise `~/
 
 **First use:** close older clients before upgrading. Opening `accounts.sqlite3` imports the old `auth.sqlite3` (or `auth.sqlite`) as `default` and `accounts/<name>.sqlite3` as named accounts. Configured old filenames resolve to `accounts.sqlite3` in the same directory. A custom file with the old schema is upgraded in place. Successfully imported files are removed after commit, without backup. An unreadable or busy account is left in place for retry at the next startup; other accounts remain usable. Existing accounts, including signed-out ones, are never overwritten by migration.
 
-Run `omp-kiro accounts` to inspect the result without contacting Kiro. Missing profile lists are fetched during automatic discovery or `omp-kiro models`, never guessed from the previous selection. During account discovery each profile or model lookup has a 10-second limit and no automatic retries, so one offline account cannot stall the others indefinitely. For manual recovery, run `omp-kiro auth profiles --account <name>` and then `omp-kiro models`.
+Run `omp-kiro accounts` to inspect the result without contacting Kiro. Missing or partial profile lists are fetched during automatic discovery or `omp-kiro models`, never guessed from the previous selection. During account discovery each profile or model lookup has a 10-second limit and no automatic retries, so one offline account cannot stall the others indefinitely. For manual recovery, run `omp-kiro auth profiles --account <name>` and then `omp-kiro models`.
 
 ```bash
 npx github:emotionbug/omp-kiro auth status --json
@@ -264,7 +266,7 @@ Setup installs the OMP extension and registers **Kiro HTTP (OMP)**: profile `kir
 
 `--profile another-id` chooses a separate OMP profile; `--omp-command /absolute/path/omp` selects the executable. Existing matching OMP profiles retain unrelated environment, settings, models, and disabled state. Conflicting commands, auth paths, transports, and non-OMP profiles are rejected rather than overwritten. The old direct-native `kiro-http` profile and its history are not converted or deleted.
 
-For private device setup in Passession, enter a local account name and, for Identity Center, the company access portal URL and issuer region. Approve the device code only on the verification page; do not enter passwords or tokens in the setup dialog. A saved sign-in can still have no Kiro profiles or models. Check your organization's Kiro access in that case. If discovery failed instead, retry **Refresh models** without repeating sign-in.
+For private device setup in Passession, enter a local account name and, for Identity Center, the company access portal URL and issuer region. Approve the device code only on the verification page; do not enter passwords or tokens in the setup dialog. For multiple profiles, choose **No default** to use them all without setting a preference. A saved sign-in can still have no Kiro profiles or models. Check your organization's Kiro access in that case. If discovery failed instead, retry **Refresh models** without repeating sign-in.
 
 ### Usage for existing OMP sessions
 
@@ -396,7 +398,7 @@ The Bun bundle must be a readable regular UTF-8 PEM file containing only certifi
 
 **Manual discovery for offline startup:** set `OMP_KIRO_DISCOVERY=manual` for the HTTP extension. OMP can start without making any Kiro request, including when it restores a session, lists cached models, or probes its registry. Startup loads only the real model metadata already saved for the current login and its profiles. With no such metadata, run `/kiro-login` or explicitly run `/kiro-models`; they discover models and update OMP's catalog immediately. A fresh OMP process using the same auth store can then select or resume those models without fetching its catalog at startup.
 
-For an explicit refresh without an OMP session, run `omp-kiro models` (or `node auth-cli.mjs models` from a checkout). Add `--account <name>` or `--profile <exact-name-or-arn>` to scope the refresh; `--profile` alone targets `default`. Scoped output shows the matching pinned selectors when available. `--json` groups models by provider; hosts needing an OMP model list may use `--omp-json`. The managed metadata is stored per account and profile in `accounts.sqlite3`; a replacement or logout invalidates that login's saved rows. The metadata is not a credential, proof of current service availability, or a guarantee of quota.
+For an explicit refresh without an OMP session, run `omp-kiro models` (or `node auth-cli.mjs models` from a checkout). Add `--account <name>` or `--profile <exact-name-or-arn>` to scope the refresh; `--profile` alone targets `default`. If discovery is partial, use an exact assigned ARN to scope the refresh: a name may be ambiguous across regions. Scoped output shows the matching pinned selectors when available. `--json` groups models by provider; hosts needing an OMP model list may use `--omp-json`. The managed metadata is stored per account and profile in `accounts.sqlite3`; a replacement or logout invalidates that login's saved rows. The metadata is not a credential, proof of current service availability, or a guarantee of quota.
 
 In a Passession build that supports live catalog refresh, picking a newly listed account model also reloads its saved metadata into the open OMP session if needed. The picker does not sign in, contact Kiro, or substitute the pooled model when the named route is unavailable.
 
